@@ -83,7 +83,7 @@ export default function Portfolio() {
         message: string
         details: string[]
     } | null>(null)
-    const searchTimerRef = useRef<ReturnType<typeof setTimeout>>()
+    const searchTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
     const dropdownRef = useRef<HTMLDivElement>(null)
 
     const navigate = useNavigate()
