@@ -742,7 +742,7 @@ class TestPortfolioOverviewEndpoint:
             )
             db.commit()
 
-        with patch("api.main._get_reverse_stock_map_cached_only", return_value=self.code_to_name):
+        with patch("api.routers.portfolio._get_reverse_stock_map_cached_only", return_value=self.code_to_name):
             response = self.client.get("/v1/portfolio/overview", headers=self.headers)
 
         assert response.status_code == 200
