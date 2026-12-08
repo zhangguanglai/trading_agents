@@ -31,6 +31,12 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
+      - name: Prepare sqlite data directory
+        # `data/` is gitignored, so a fresh checkout has no such directory and
+        # sqlite (DATABASE_URL=sqlite:///./data/test_tradingagents.db) fails with
+        # "unable to open database file" — every auth fixture then gets a 500.
+        run: mkdir -p data
+
       - name: Lint with ruff
         run: uv run ruff check .
 
