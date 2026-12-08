@@ -64,22 +64,19 @@ def get_cyq_perf(self, symbol: str, start_date: str, end_date: str) -> pd.DataFr
             self._ts.cyq_perf,
             ts_code=ts_code,
             start_date=start_date.replace("-", ""),
-            end_date=end_date.replace("-", "")
+            end_date=end_date.replace("-", ""),
         )
         return df if df is not None and not df.empty else None
     except Exception as e:
         return None
+
 
 def get_cyq_chips(self, symbol: str, trade_date: str) -> pd.DataFrame | None:
     """获取筹码分布明细 (cyq_chips)"""
     self._init_ts()
     ts_code = self._to_tushare_code(symbol)
     try:
-        df = self._call_with_retry(
-            self._ts.cyq_chips,
-            ts_code=ts_code,
-            trade_date=trade_date.replace("-", "")
-        )
+        df = self._call_with_retry(self._ts.cyq_chips, ts_code=ts_code, trade_date=trade_date.replace("-", ""))
         return df if df is not None and not df.empty else None
     except Exception as e:
         return None
@@ -120,15 +117,18 @@ python -c "from tradingagents.dataflows.providers.cn_tushare_provider import CnT
 from pydantic import BaseModel
 from typing import List, Optional
 
+
 class ChipDistributionItem(BaseModel):
     price_low: float
     price_high: float
     percent: float
 
+
 class Dim6Score(BaseModel):
-    score: int          # 0 or 1
-    label: str          # "✅" / "⚠️" / "❌"
+    score: int  # 0 or 1
+    label: str  # "✅" / "⚠️" / "❌"
     detail: str
+
 
 class ChipDeepResult(BaseModel):
     meta: dict
@@ -167,8 +167,10 @@ class ChipDeepAnalyzer:
 def to_markdown(result: ChipDeepResult) -> str:
     pass
 
+
 def to_html(result: ChipDeepResult) -> str:
     pass
+
 
 def to_json_data(result: ChipDeepResult) -> dict:
     pass
@@ -187,6 +189,7 @@ def to_json_data(result: ChipDeepResult) -> dict:
 from tradingagents.chip_deep.analyzer import ChipDeepAnalyzer
 from tradingagents.chip_deep.models import ChipDeepResult
 
+
 @app.get("/v1/chip-deep/analyze", response_model=ChipDeepResult)
 async def chip_deep_analyze(
     symbol: str = Query(..., description="股票代码，如 000951.SZ"),
@@ -197,6 +200,7 @@ async def chip_deep_analyze(
     analyzer = ChipDeepAnalyzer(symbol, lookback_days)
     result = await analyzer.analyze()
     return result
+
 
 @app.get("/v1/chip-deep/search")
 async def chip_deep_search(
@@ -335,8 +339,10 @@ from pathlib import Path
 
 CACHE_DIR = Path("./dataflows/data_cache/chip_deep")
 
+
 def get_cache_key(symbol: str, date: str, data_type: str) -> str:
     return hashlib.md5(f"{symbol}:{date}:{data_type}".encode()).hexdigest()
+
 
 def get_cached(symbol: str, date: str, data_type: str) -> pd.DataFrame | None:
     key = get_cache_key(symbol, date, data_type)
@@ -344,6 +350,7 @@ def get_cached(symbol: str, date: str, data_type: str) -> pd.DataFrame | None:
     if cache_file.exists():
         return pd.read_parquet(cache_file)
     return None
+
 
 def set_cached(symbol: str, date: str, data_type: str, df: pd.DataFrame) -> None:
     key = get_cache_key(symbol, date, data_type)
@@ -363,26 +370,27 @@ def set_cached(symbol: str, date: str, data_type: str, df: pd.DataFrame) -> None
 async def analyze(self) -> ChipDeepResult:
     # 尝试获取 cyq_chips
     chips_data = await self._get_chips_with_fallback()
-    
+
     if chips_data is None:
         # 降级：使用成交量模拟筹码分布
         return await self._analyze_with_fallback()
-    
+
     # 正常分析
     return await self._analyze_full(chips_data)
+
 
 async def _get_chips_with_fallback(self):
     # 先尝试缓存
     cached = get_cached(self.symbol, self.end_date, "cyq_chips")
     if cached is not None:
         return cached
-    
+
     # 再尝试 Tushare
     df = route_to_vendor("get_cyq_chips", symbol=self.symbol, trade_date=self.end_date)
     if df is not None:
         set_cached(self.symbol, self.end_date, "cyq_chips", df)
         return df
-    
+
     return None
 ```
 

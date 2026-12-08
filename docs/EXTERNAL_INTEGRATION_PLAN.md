@@ -115,38 +115,28 @@ api/
 from pydantic import BaseModel, Field
 from typing import List, Optional, Literal
 
+
 class ExternalAnalyzeRequest(BaseModel):
     """外部平台分析请求"""
+
     symbol: str = Field(..., description="股票代码，如 600519.SH 或 0700.HK")
     query: Optional[str] = Field(None, description="自然语言查询，如'分析一下茅台短线'")
     horizons: List[Literal["short", "medium"]] = Field(
-        default=["short"],
-        description="分析周期: short=短线, medium=中线"
+        default=["short"], description="分析周期: short=短线, medium=中线"
     )
-    focus_areas: List[str] = Field(
-        default=[],
-        description="关注维度，如 ['技术面', '资金面', '基本面']"
-    )
+    focus_areas: List[str] = Field(default=[], description="关注维度，如 ['技术面', '资金面', '基本面']")
     user_context: Optional[dict] = Field(
-        None,
-        description="用户上下文: {objective, risk_profile, cash_available, current_position}"
+        None, description="用户上下文: {objective, risk_profile, cash_available, current_position}"
     )
-    webhook_url: Optional[str] = Field(
-        None,
-        description="异步回调URL，分析完成后POST结果"
-    )
-    callback_id: Optional[str] = Field(
-        None,
-        description="业务方回调ID，原样返回"
-    )
+    webhook_url: Optional[str] = Field(None, description="异步回调URL，分析完成后POST结果")
+    callback_id: Optional[str] = Field(None, description="业务方回调ID，原样返回")
+
 
 class WebhookRegisterRequest(BaseModel):
     """注册回调地址请求"""
+
     url: str = Field(..., description="回调URL")
-    events: List[str] = Field(
-        default=["job.completed", "job.failed"],
-        description="订阅的事件类型"
-    )
+    events: List[str] = Field(default=["job.completed", "job.failed"], description="订阅的事件类型")
 ```
 
 #### 3.2.2 响应模型
@@ -154,63 +144,74 @@ class WebhookRegisterRequest(BaseModel):
 ```python
 class DecisionData(BaseModel):
     """最终决策数据"""
+
     direction: str = Field(..., description="方向: 偏多/偏空/中性")
     confidence: Optional[int] = Field(None, description="置信度 0-100")
     target_price: Optional[float] = Field(None, description="目标价")
     stop_loss: Optional[float] = Field(None, description="止损价")
 
+
 class RiskItem(BaseModel):
     """风险约束项"""
+
     type: str = Field(..., description="约束类型")
     content: str = Field(..., description="具体内容")
 
+
 class KeyMetric(BaseModel):
     """关键指标"""
+
     name: str = Field(..., description="指标名称")
     value: str = Field(..., description="指标值")
     signal: str = Field(..., description="信号: positive/negative/neutral")
 
+
 class AnalystReport(BaseModel):
     """单个分析师报告"""
+
     agent: str = Field(..., description="分析师名称")
     status: str = Field(..., description="状态: completed/error/skipped")
     content: Optional[str] = Field(None, description="报告内容")
     tools_used: List[str] = Field(default=[], description="使用的工具")
 
+
 class TradingPlan(BaseModel):
     """交易计划"""
+
     direction: str = Field(..., description="方向")
     position_size: Optional[str] = Field(None, description="建议仓位")
     entry_conditions: List[str] = Field(default=[], description="入场条件")
     exit_conditions: List[str] = Field(default=[], description="出场条件")
 
+
 class ExternalAnalyzeResponse(BaseModel):
     """外部平台分析响应 (结构化)"""
+
     job_id: str = Field(..., description="任务ID")
     status: str = Field(..., description="状态: pending/running/completed/failed")
     symbol: str = Field(..., description="股票代码")
     symbol_name: Optional[str] = Field(None, description="股票名称")
     horizon: str = Field(..., description="分析周期")
-    
+
     # 核心决策
     decision: DecisionData = Field(..., description="最终决策")
-    
+
     # 风控约束
     risk_items: List[RiskItem] = Field(default=[], description="风险约束列表")
-    
+
     # 关键指标
     key_metrics: List[KeyMetric] = Field(default=[], description="关键指标列表")
-    
+
     # 报告内容
     report_text: Optional[str] = Field(None, description="完整报告文本")
     analyst_reports: List[AnalystReport] = Field(default=[], description="各分析师报告")
-    
+
     # 交易计划
     trading_plan: Optional[TradingPlan] = Field(None, description="交易计划")
-    
+
     # 辩论摘要
     debate_summary: Optional[dict] = Field(None, description="多空辩论摘要")
-    
+
     # 元数据
     callback_id: Optional[str] = Field(None, description="业务方回调ID")
     created_at: str = Field(..., description="创建时间 ISO8601")
@@ -416,14 +417,14 @@ Content-Type: application/json
 # 新增数据库模型
 class ExternalPlatform(Base):
     __tablename__ = "external_platforms"
-    
+
     id = Column(Integer, primary_key=True)
-    name = Column(String, nullable=False)              # 平台名称，如 "stock-platform"
-    api_key = Column(String, unique=True, index=True)   # API Key
-    api_key_prefix = Column(String, default="ta-sk")   # 前缀
-    webhook_url = Column(String, nullable=True)         # 默认回调地址
-    rate_limit_per_minute = Column(Integer, default=100) # 每分钟限流
-    daily_quota = Column(Integer, default=1000)         # 每日配额
+    name = Column(String, nullable=False)  # 平台名称，如 "stock-platform"
+    api_key = Column(String, unique=True, index=True)  # API Key
+    api_key_prefix = Column(String, default="ta-sk")  # 前缀
+    webhook_url = Column(String, nullable=True)  # 默认回调地址
+    rate_limit_per_minute = Column(Integer, default=100)  # 每分钟限流
+    daily_quota = Column(Integer, default=1000)  # 每日配额
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.now)
     last_used_at = Column(DateTime, nullable=True)
@@ -549,30 +550,28 @@ git push origin main
 import requests
 from typing import Optional, Dict, Any
 
+
 class TradingAgentsClient:
     """TradingAgents API 客户端"""
-    
+
     def __init__(self, api_key: str, base_url: str = "https://tradingagents.up.railway.app"):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
-        self.headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
-        }
-    
+        self.headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
     def analyze_sync(self, symbol: str, **kwargs) -> Dict[str, Any]:
         """
         同步分析，阻塞等待结果
-        
+
         Args:
             symbol: 股票代码，如 "600519.SH"
             horizons: ["short"] 或 ["short", "medium"]
             focus_areas: ["技术面", "资金面"]
             user_context: {"objective": "加仓", "risk_profile": "平衡"}
-            
+
         Returns:
             结构化分析结果
-            
+
         Raises:
             TimeoutError: 分析超时 (>900秒)
             RateLimitError: 限流
@@ -581,43 +580,35 @@ class TradingAgentsClient:
             f"{self.base_url}/v1/ext/analyze/sync",
             headers=self.headers,
             json={"symbol": symbol, **kwargs},
-            timeout=950  # 略大于服务端超时
+            timeout=950,  # 略大于服务端超时
         )
         response.raise_for_status()
         return response.json()
-    
+
     def analyze_async(self, symbol: str, webhook_url: str, **kwargs) -> str:
         """
         异步分析，返回 job_id
-        
+
         Args:
             symbol: 股票代码
             webhook_url: 回调地址
             callback_id: 业务方ID
-            
+
         Returns:
             job_id
         """
         response = requests.post(
             f"{self.base_url}/v1/ext/analyze/async",
             headers=self.headers,
-            json={
-                "symbol": symbol,
-                "webhook_url": webhook_url,
-                **kwargs
-            },
-            timeout=30
+            json={"symbol": symbol, "webhook_url": webhook_url, **kwargs},
+            timeout=30,
         )
         response.raise_for_status()
         return response.json()["job_id"]
-    
+
     def get_result(self, job_id: str) -> Dict[str, Any]:
         """查询分析结果"""
-        response = requests.get(
-            f"{self.base_url}/v1/ext/jobs/{job_id}",
-            headers=self.headers,
-            timeout=30
-        )
+        response = requests.get(f"{self.base_url}/v1/ext/jobs/{job_id}", headers=self.headers, timeout=30)
         response.raise_for_status()
         return response.json()
 
@@ -627,11 +618,7 @@ client = TradingAgentsClient(api_key="ta-sk-xxxxx")
 
 # 同步分析
 try:
-    result = client.analyze_sync(
-        symbol="600519.SH",
-        horizons=["short"],
-        focus_areas=["技术面", "资金面"]
-    )
+    result = client.analyze_sync(symbol="600519.SH", horizons=["short"], focus_areas=["技术面", "资金面"])
     print(f"方向: {result['decision']['direction']}")
     print(f"置信度: {result['decision']['confidence']}%")
     print(f"目标价: {result['decision']['target_price']}")
@@ -640,9 +627,7 @@ except requests.exceptions.Timeout:
 
 # 异步分析
 job_id = client.analyze_async(
-    symbol="600519.SH",
-    webhook_url="https://stock-platform.com/api/callbacks/tradingagents",
-    callback_id="user_123_456"
+    symbol="600519.SH", webhook_url="https://stock-platform.com/api/callbacks/tradingagents", callback_id="user_123_456"
 )
 print(f"Job ID: {job_id}")
 ```
@@ -657,39 +642,37 @@ import json
 
 app = FastAPI()
 
+
 @app.post("/api/callbacks/tradingagents")
 async def handle_tradingagents_callback(request: Request):
     """接收 TradingAgents 分析完成回调"""
     payload = await request.json()
-    
-    event = payload["event"]          # "job.completed" 或 "job.failed"
+
+    event = payload["event"]  # "job.completed" 或 "job.failed"
     job_id = payload["job_id"]
     callback_id = payload["callback_id"]  # 业务方ID
     data = payload["data"]
-    
+
     if event == "job.completed":
         # 存储分析结果
         await save_analysis_result(
             user_id=extract_user_from_callback_id(callback_id),
             symbol=data["symbol"],
             decision=data["decision"],
-            report=data["report_text"]
+            report=data["report_text"],
         )
-        
+
         # 推送通知给用户
         await notify_user(
             user_id=extract_user_from_callback_id(callback_id),
             title=f"{data['symbol']} 分析完成",
-            body=f"方向: {data['decision']['direction']}, 置信度: {data['decision']['confidence']}%"
+            body=f"方向: {data['decision']['direction']}, 置信度: {data['decision']['confidence']}%",
         )
-    
+
     elif event == "job.failed":
         # 记录失败日志
-        await log_analysis_failure(
-            job_id=job_id,
-            error=data.get("error", "Unknown error")
-        )
-    
+        await log_analysis_failure(job_id=job_id, error=data.get("error", "Unknown error"))
+
     return {"status": "ok"}
 ```
 
