@@ -115,10 +115,20 @@ class Propagator:
         Args:
             callbacks: Optional list of callback handlers for tool execution tracking.
                        Note: LLM callbacks are handled separately via LLM constructor.
+
+        Observability callbacks are appended automatically so every invocation
+        path (``TradingAgentsGraph.propagate``, the API's direct ``astream`` and
+        scheduled jobs) produces the same node-level traces.  When tracing is
+        disabled or unavailable the builder returns ``[]`` and behaviour is
+        unchanged.
         """
+        from tradingagents.observability.langfuse_tracing import with_tracing_callbacks
+
+        effective_callbacks = with_tracing_callbacks(callbacks)
+
         config = {"recursion_limit": self.max_recur_limit}
-        if callbacks:
-            config["callbacks"] = callbacks
+        if effective_callbacks:
+            config["callbacks"] = effective_callbacks
         return {
             "stream_mode": "values",
             "config": config,
