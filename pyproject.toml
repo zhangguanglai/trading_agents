@@ -36,6 +36,11 @@ dependencies = [
     "markdown>=3.7",
     "redis[hiredis]>=5.0.0",
     "alembic>=1.14.0",
+    # Observability: Langfuse-compatible spans exported over OTLP to the
+    # platform collector (no direct Langfuse host connection).
+    "langfuse>=3.0.0",
+    "opentelemetry-sdk>=1.25.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.25.0",
 ]
 
 [project.scripts]

@@ -39,6 +39,7 @@ from .setup import GraphSetup
 from .propagation import Propagator
 from .reflection import Reflector
 from .signal_processing import SignalProcessor
+from tradingagents.observability.langfuse_tracing import tracing_callbacks
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,7 @@ class TradingAgentsGraph:
         self.curr_state = None
         self.ticker = None
         self.log_states_dict = {}  # date to full state dict
+        self._current_job_id: Optional[str] = None
 
         # Set up the graph with checkpointer
         self.graph = self.graph_setup.setup_graph(selected_analysts, checkpointer=self.checkpointer)
@@ -241,42 +243,61 @@ class TradingAgentsGraph:
         selected_analysts: Optional[List[str]] = None,
         request_source: str = "api",
         thread_id: Optional[str] = None,
+        job_id: Optional[str] = None,
+        window: Optional[str] = None,
     ):
-        """Run the trading agents graph for a company on a specific date."""
+        """Run the trading agents graph for a company on a specific date.
 
+        ``job_id`` becomes the Langfuse trace name so the trace can be joined
+        with ``/v1/jobs/{job_id}/events`` and the eval-results log entry.  The
+        trace metadata records symbol, window and the quick/deep model ids.
+        When tracing is disabled this is a no-op.
+        """
         self.ticker = company_name
+        self._current_job_id = job_id
+        trace_metadata = {
+            "job_id": job_id or "",
+            "symbol": company_name,
+            "trade_date": str(trade_date),
+            "window": window or "multi",
+            "quick_model": self.config.get("quick_think_llm", ""),
+            "deep_model": self.config.get("deep_think_llm", ""),
+            "llm_provider": self.config.get("llm_provider", ""),
+            "request_source": request_source,
+        }
 
-        # Initialize state
-        init_agent_state = self.propagator.create_initial_state(
-            company_name,
-            trade_date,
-            user_context=user_context,
-            selected_analysts=selected_analysts,
-            request_source=request_source,
-        )
-        args = self.propagator.get_graph_args()
+        with tracing_callbacks(trace_name=job_id, metadata=trace_metadata) as observability_callbacks:
+            # Initialize state
+            init_agent_state = self.propagator.create_initial_state(
+                company_name,
+                trade_date,
+                user_context=user_context,
+                selected_analysts=selected_analysts,
+                request_source=request_source,
+            )
+            args = self.propagator.get_graph_args(callbacks=observability_callbacks)
 
-        # Use thread_id for checkpointer
-        if thread_id:
-            args["config"]["configurable"] = {"thread_id": thread_id}
-        elif not args["config"].get("configurable"):
-            # Default fallback for standalone runs
-            args["config"]["configurable"] = {"thread_id": f"{company_name}_{trade_date}"}
+            # Use thread_id for checkpointer
+            if thread_id:
+                args["config"]["configurable"] = {"thread_id": thread_id}
+            elif not args["config"].get("configurable"):
+                # Default fallback for standalone runs
+                args["config"]["configurable"] = {"thread_id": f"{company_name}_{trade_date}"}
 
-        if self.debug:
-            # Debug mode with tracing
-            trace = []
-            for chunk in self.graph.stream(init_agent_state, **args):
-                if len(chunk["messages"]) == 0:
-                    pass
-                else:
-                    chunk["messages"][-1].pretty_print()
-                    trace.append(chunk)
+            if self.debug:
+                # Debug mode with tracing
+                trace = []
+                for chunk in self.graph.stream(init_agent_state, **args):
+                    if len(chunk["messages"]) == 0:
+                        pass
+                    else:
+                        chunk["messages"][-1].pretty_print()
+                        trace.append(chunk)
 
-            final_state = trace[-1]
-        else:
-            # Standard mode without tracing
-            final_state = self.graph.invoke(init_agent_state, **args)
+                final_state = trace[-1]
+            else:
+                # Standard mode without tracing
+                final_state = self.graph.invoke(init_agent_state, **args)
 
         # Store current state for reflection
         self.curr_state = final_state
@@ -292,6 +313,8 @@ class TradingAgentsGraph:
         company_name: str,
         trade_date: str,
         query: Optional[str] = None,
+        job_id: Optional[str] = None,
+        window: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run a single integrated analysis.
 
@@ -302,6 +325,8 @@ class TradingAgentsGraph:
         Returns a dict with short_term result and user_intent.
         """
         self.ticker = company_name
+        self._current_job_id = job_id
+        horizon = window or "short"
 
         # Parse intent from query, or build a minimal intent from ticker alone
         if query:
@@ -322,17 +347,28 @@ class TradingAgentsGraph:
         logger.info(f"[TradingAgentsGraph] Collecting data for {ticker} {trade_date}…")
         self.data_collector.collect(ticker, trade_date)
 
-        graph_args = self.propagator.get_graph_args()
+        trace_metadata = {
+            "job_id": job_id or "",
+            "symbol": ticker,
+            "trade_date": str(trade_date),
+            "window": horizon,
+            "quick_model": self.config.get("quick_think_llm", ""),
+            "deep_model": self.config.get("deep_think_llm", ""),
+            "llm_provider": self.config.get("llm_provider", ""),
+            "request_source": "async",
+        }
 
-        state = self.propagator.create_initial_state(ticker, trade_date, user_intent=user_intent, horizon="short")
-        final_state = await self.graph.ainvoke(state, **graph_args)
+        with tracing_callbacks(trace_name=job_id, metadata=trace_metadata) as observability_callbacks:
+            graph_args = self.propagator.get_graph_args(callbacks=observability_callbacks)
+            state = self.propagator.create_initial_state(ticker, trade_date, user_intent=user_intent, horizon=horizon)
+            final_state = await self.graph.ainvoke(state, **graph_args)
 
         # Evict cached data to free memory
         self.data_collector.evict(ticker, trade_date)
 
-        result = self._build_horizon_result("short", final_state)
+        result = self._build_horizon_result(horizon, final_state)
 
-        self._log_state_dual(trade_date, result, {}, user_intent)
+        self._log_state_dual(trade_date, result, {}, user_intent, job_id=job_id)
 
         return {
             "short_term": result,
@@ -370,10 +406,12 @@ class TradingAgentsGraph:
         short_result: Dict[str, Any],
         medium_result: Dict[str, Any],
         user_intent: Dict[str, Any],
+        job_id: Optional[str] = None,
     ) -> None:
         """Log dual-horizon results to a JSON file."""
         ticker = self._safe_ticker(short_result.get("company_of_interest") or self.ticker or "unknown")
         entry = {
+            "job_id": job_id or getattr(self, "_current_job_id", None) or "",
             "user_intent": user_intent,
             "short_term": short_result,
             "medium_term": medium_result,
@@ -392,6 +430,7 @@ class TradingAgentsGraph:
     def _log_state(self, trade_date, final_state):
         """Log the final state to a JSON file."""
         self.log_states_dict[str(trade_date)] = {
+            "job_id": getattr(self, "_current_job_id", None) or "",
             "company_of_interest": final_state["company_of_interest"],
             "trade_date": final_state["trade_date"],
             "instrument_context": final_state.get("instrument_context", {}),
