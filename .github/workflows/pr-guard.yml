@@ -1,0 +1,17 @@
+name: pr-guard
+
+# docs: agent-platform/docs/delivery-flow-guard.md
+# Rules live in agent-platform so the three repos cannot drift.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  guard:
+    uses: zhangguanglai/agent-platform/.github/workflows/pr-guard.yml@main
