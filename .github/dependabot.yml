@@ -31,6 +31,12 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # typescript 7 需要 @typescript-eslint >= 9（当前 8.x 的 peer 是 <6.1.0），
+      # 升级会卡在 npm ci 的 ERESOLVE。等上游支持后删掉本规则并手动升级。
+      - dependency-name: "typescript"
+        update-types:
+          - "version-update:semver-major"
 
   # GitHub Actions
   - package-ecosystem: "github-actions"
