@@ -16,7 +16,7 @@
 | 测试 | `tests/` 30 个测试文件；CI 覆盖率门禁 40（指南记录实测约 41%）；`-m "not network"` 默认排除触网 | 7 个 skip/xfail 未修复；单测因全链 import LangGraph 而慢 |
 | CI | `ci-checks.yml`：ruff check/format、pytest+cov、eslint、tsc、空库 `alembic upgrade head && alembic check`、运维脚本 py_compile、split compose 配置校验 | 无 mypy、无 pre-commit、无 import 边界检查、无依赖/secret 扫描 |
 | 部署 | 单体 `docker-compose.yml`；`docker-compose.split.yml`（migrate→redis→api/scheduler，mem_limit、healthcheck、不可变 digest）；GHCR 多架构发布；`scripts/vps_deploy.sh`/`vps_backup.py`/`vps_monitor.py` | 多实例受内存 JobStore + MemorySaver 限制；回滚与恢复演练未常态化 |
-| 可观测 | `tradingagents/observability/`：Langfuse 兼容 OTLP 追踪，按 LangGraph 节点出 span，含 token usage、model tier、脱敏与 no-op 降级；`tests/test_observability.py` 覆盖；**出口已定为用户本地自建 Langfuse，走 OTLP** | 仅 `graph/propagation.py` 一处接入，图外 LLM 调用（意图解析、结构化抽取、VLM）无 trace；只实现 trace、无 metrics pipeline；`AGENTTEAMS_OTEL_*` / `OTEL_*` 未写入 `.env.example` 与 `guide/`；成本无落库 |
+| 可观测 | `tradingagents/observability/`：Langfuse 兼容 OTLP 追踪，按 LangGraph 节点出 span，含 token usage、model tier、脱敏与 no-op 降级；`tests/test_observability.py` 覆盖；**出口已定为用户本地自建 Langfuse，走 OTLP** | 仅 `graph/propagation.py` 一处接入，图外 LLM 调用（意图解析、结构化抽取、VLM）无 trace；只实现 trace、无 metrics pipeline；`AGENTTEAMS_OTEL_*` / `OTEL_*` 未写入 `.env.example` 与 `guide/`；成本未计算（模型价格尚未在 Langfuse 侧配置） |
 | 功能面 | 自然语言意图、短/中线、辩论可视化、研报历史、持仓导入（含 VLM 截图识别）、定时分析、跟踪看板、chip-deep、`backtest_service.py` 已存在 | 回测无前端入口与效果口径；chip-deep 未收口；无成本/延迟治理 |
 
 **结论**：基础能力（分析主链路、部署、CI 门禁、trace 骨架）已具备，本轮迭代应围绕三个方向收敛：① **可观测从"有 trace"到"能归因、能告警"**；② **工程化从"有门禁"到"门禁可信、反馈快"**；③ **功能从"能分析"到"能验证效果、控住成本"**。
@@ -29,7 +29,7 @@
 
 | 版本 | 迭代 | 主题 | 阶段目标（一句话） | 完成标志 |
 |---|---|---|---|---|
-| **v0.6.0** | 1–2（第 1–4 周） | 观测闭环 | 一次分析在本地自建 Langfuse（OTLP 上报）里可完整归因到任务/标的/模型/成本，异常能被告警 | 图外 LLM 调用 100% 有 trace；成本可按天/按标的查询；trace 与指标均经 OTLP 进入本地 Langfuse；接入文档可交付给新环境 |
+| **v0.6.0** | 1–2（第 1–4 周） | 观测闭环 | 一次分析在本地自建 Langfuse（OTLP 上报）里可完整归因到任务/标的/模型/成本，异常能被告警 | 图外 LLM 调用 100% 有 trace；成本按 Langfuse 模型价格配置自动计算，可按天/按标的查看；trace 与指标均经 OTLP 进入本地 Langfuse；接入文档可交付给新环境 |
 | **v0.7.0** | 3–4（第 5–8 周） | 质量门禁 | PR 反馈 <3 分钟且门禁可信，前端与契约纳入自动验证 | 覆盖率门禁 60；前端测试进 CI；E2E 冒烟在 main 跑通 |
 | **v0.8.0** | 5–6（第 9–12 周） | 功能深化 | 分析建议可被回测验证，单次分析成本与耗时可控 | 回测页面可用且有命中率口径；单次 LLM 成本下降 ≥20% |
 | **v1.0.0** | 7–8（第 13–16 周） | 可发布基线 | 支持多实例与可靠发布/回滚，架构决策可追溯 | Redis JobStore 强制生效；发布与恢复演练各 1 次通过 |
@@ -48,7 +48,7 @@
 |---|---|---|---|---|
 | OBS-1 | 图外 LLM 调用接入 tracing：`graph/intent_parser.py`、`services/report_service.py` 结构化抽取、`vlm_service` / `vlm_position_parser` | P0 | 后端引擎 | Langfuse 中单次分析可见 intent / 结构化抽取 / VLM span；用 in-memory exporter 加测试，断言 span 名称与层级 |
 | OBS-2 | trace 语义标准化：`job_id` 作为 trace/session，附 `symbol`、`horizon`、`model_tier`、`user_hash`（哈希，禁止明文邮箱/Key） | P0 | 后端引擎 | 可按 symbol 与 session 过滤；脱敏用例覆盖邮箱、`sk-*`、`Authorization` |
-| OBS-3 | LLM 用量与成本归因：reports 侧记录 token 用量与估算成本，单价表走配置 | P0 | 后端 + 部署 | 附 Alembic 迁移并本地验证 upgrade/downgrade；可按日/按标的聚合成本；缺单价表时不阻断分析 |
+| OBS-3 | LLM 用量上报与成本口径：reports 侧只落 token 用量与模型名（供本地审计），**模型价格统一在 Langfuse 侧配置**，成本由 Langfuse 按 model 价格自动计算；仓库不内置任何价格数据 | P0 | 后端 + 部署 | 附 Alembic 迁移并本地验证 upgrade/downgrade；字段只含 token/model，无价格列与价格常量；Langfuse 中按 model/天/标的可看成本；价格缺失时只显示 token，不阻断分析 |
 | OBS-4 | Langfuse/OTLP 接入文档与配置样例：`guide/observability.md`、`.env.example` 增补 `AGENTTEAMS_OTEL_ENABLED`、`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`、`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`、`OTEL_EXPORTER_OTLP_HEADERS`、`OTEL_SERVICE_NAME`、`TA_OBSERVABILITY_EXPORT_TIMEOUT_MS`；文档只写占位符（如 `http://<langfuse-host>/api/public/otel/v1/traces`），不写死实例地址与密钥 | P0 | 部署 + 测试 | 只改环境变量即可接入自建 Langfuse；未配置时为 no-op，`/readyz` 可见 `tracing=off`；仓库内检索不到实例地址与任何 Langfuse Key |
 | OBS-5 | 指标经同一 OTLP 出口上报：新增 MeterProvider + OTLPMetricExporter，上报 `analysis_total{status}`、`analysis_duration_seconds`、`llm_tokens_total`、`provider_call_total{vendor,status}`、`executor_queue_depth` 到本地 Langfuse 的 OTLP metrics 端点 | P1 | 部署 + 后端 | 指标在 Langfuse 面板可查且可按 model/symbol 下钻；实例不可达时降级 no-op、不影响分析；不引入 Prometheus 依赖与 `/metrics` 端点 |
 | OBS-6 | SLO 与告警闭环：成功率 <95%、`job.overtime` 突增、`/healthz` 503 → 复用现有企微/邮件通知（阈值数据取自 Langfuse 指标与本地日志） | P1 | 部署 + 测试 | 三类告警各演练 1 次并留记录；告警含 job_id 与 Langfuse 排查入口 |
@@ -74,7 +74,7 @@
 | ID | 事项 | 优先级 | 负责 | 验收标准 |
 |---|---|---|---|---|
 | FEA-1 | 分析准确率回测：复用 `services/backtest_service.py`，补前端入口与口径 | P0 | 后端 + 前端 | 可选标的/区间/持有天数；输出命中率、样本量、平均收益；样本 <30 不展示结论；页面含"非投资建议"声明 |
-| FEA-2 | LLM 成本治理：单次分析 token 预算、单 analyst 超时、可缓存 prompt 复用 | P1 | 后端引擎 | 超预算时降级/截断而非整单失败；单 analyst 超时不拖垮任务；对比基线单次成本 ↓≥20% |
+| FEA-2 | LLM 成本治理：token 预算（仓库侧唯一可强制的口径）、单 analyst 超时、可缓存 prompt 复用；金额成本仅作观测，取自 Langfuse | P1 | 后端引擎 | 超预算时降级/截断而非整单失败；单 analyst 超时不拖垮任务；对比 v0.6 基线，单次 token 与 Langfuse 成本均 ↓≥20% |
 | FEA-3 | 数据源熔断与 job 内缓存：同标的同交易日只拉一次，失败 provider 窗口内短路 | P1 | 后端引擎 | 7 个 analyst 共享一次采集；短路窗口可配；命中/回退/错误进指标 |
 | FEA-4 | 报告归档与查询索引：`reports(symbol, trade_date)`、`reports(user_id, created_at)`、`scheduled_analyses(user_id)` | P1 | 后端 + 部署 | `EXPLAIN QUERY PLAN` 命中索引；归档策略写入 `guide/operations.md` |
 | FEA-5 | chip-deep 收口（对齐 PRD v2）与外部平台 API 内测（仅内部/受邀，不做商业化） | P2 | 后端 + 前端 | chip-deep 页面可用且失败有明确提示；API Token 鉴权 + 限流 + 审计日志 |
@@ -95,9 +95,9 @@
 
 | 里程碑 | 时点 | 交付物 | 退出条件 |
 |---|---|---|---|
-| M1 观测可用 | v0.6.0 末（第 4 周） | 经 OTLP 进入本地 Langfuse 的全链路 trace 与核心指标、成本查询、接入文档、3 类告警 | OBS-1~4 全绿，OBS-5/6 至少一项上线；联通证据来自用户本地环境 |
+| M1 观测可用 | v0.6.0 末（第 4 周） | 经 OTLP 进入本地 Langfuse 的全链路 trace 与核心指标、按 Langfuse 价格配置的成本视图、接入文档、3 类告警 | OBS-1~4 全绿，OBS-5/6 至少一项上线；联通证据来自用户本地环境 |
 | M2 门禁达标 | v0.7.0 末（第 8 周） | 覆盖率 60、前端测试进 CI、E2E 冒烟、类型契约 | PR 反馈 <3 分钟且 main 常绿 |
-| M3 效果可验证 | v0.8.0 末（第 12 周） | 回测页面、成本治理、数据源熔断、索引与归档 | 回测口径评审通过；单次成本 ↓20% |
+| M3 效果可验证 | v0.8.0 末（第 12 周） | 回测页面、成本治理、数据源熔断、索引与归档 | 回测口径评审通过；单次 token 与 Langfuse 成本均 ↓20% |
 | M4 可发布基线 | v1.0.0 末（第 16 周） | 多实例、发布/恢复演练记录、ADR 库、许可结论 | REL-1/2/5 完成，演练有记录 |
 
 节奏规则：
@@ -127,8 +127,9 @@
 
 | 依赖 | 用途 | 缺失时的影响 | 应对 |
 |---|---|---|---|
-| 用户本地自建 Langfuse（OTLP 出口，`AGENTTEAMS_OTEL_ENABLED` + `OTEL_EXPORTER_OTLP_*` 注入） | trace、指标与成本归因 | 降级为 no-op：功能不受影响，但 OBS-1~5 无法验收 | 文档只给占位符端点；CI 用 in-memory exporter；联通性验收在用户本地执行 |
-| LLM Key（用户页面配置或 `TA_API_KEY`）与模型单价表 | 分析运行、成本估算 | 成本只能按单价表估算，单价缺失则只记 token | 单价表做成配置，支持按模型覆盖 |
+| 用户本地自建 Langfuse（OTLP 出口，`AGENTTEAMS_OTEL_ENABLED` + `OTEL_EXPORTER_OTLP_*` 注入） | trace、指标与成本计算（含模型价格配置） | 降级为 no-op：功能不受影响，但 OBS-1~5 无法验收，成本不可见 | 文档只给占位符端点；CI 用 in-memory exporter；联通性验收在用户本地执行 |
+| Langfuse 侧模型价格配置（按 model 维护单价） | 金额成本计算 | 只能看到 token 用量，无金额成本；不影响分析与 token 预算 | 上线前由部署角色在 Langfuse 补齐所用 model 价格；缺失时降级为 token 视图 |
+| LLM Key（用户页面配置或 `TA_API_KEY`） | 分析运行 | 无法执行分析 | 页面配置优先，环境变量兜底；仓库不存 Key |
 | Tushare / AKShare / Investoday 等数据源 Key | 行情与资金数据 | 分析降级或失败 | 保持多源 fallback；熔断与缓存作为 FEA-3 交付 |
 | SMTP、企业微信 webhook | 登录验证码、报告推送、告警 | 生产登录与告警不可用 | 生产未配置时 fail-fast；告警走可配置通道 |
 | GHCR 与 VPS 主机（2C/1.6GiB，mem_limit 900m/500m） | 发布与运行 | 无法发布 | 低内存约束下新增指标/追踪需评估常驻内存 |
@@ -155,7 +156,8 @@
 |---|---|---|---|---|
 | 分析成功率（completed / 总任务） | 未统计（仅有 SLO 文字） | Langfuse 可查 | ≥95% | ≥97% |
 | P95 分析耗时 | 未统计 | Langfuse 可查 | ≤ 软超时 80% | 同比 ↓10% |
-| LLM 成本 / 次分析 | 无 | token 可落库 | 可按标的聚合 | 同比 ↓20% |
+| LLM 成本 / 次分析（金额） | 不可见（Langfuse 未配模型价格） | 由 Langfuse 按价格配置计算 | 可按标的聚合 | 同比 ↓20% |
+| LLM token / 次分析 | 部分可见（图内节点 span） | 全调用点上报 | 保持 | 同比 ↓20% |
 | LLM 调用 trace 覆盖率 | 仅图内节点 | 100% 调用点 | 保持 100% | 保持 100% |
 | 后端测试覆盖率 | ~41%（门禁 40） | ≥50% | ≥60% | ≥65% |
 | PR 主检查耗时 | 未度量 | 可度量 | <3 分钟 | <3 分钟 |
@@ -171,14 +173,14 @@
 - 热榜选股、外部行情聚合等不稳定或合规风险高的数据源（历史已移除，不回归）。
 - 多租户/企业版隔离、策略市场、付费订阅（涉及许可与计费，待 REL-5 结论）。
 - 全仓 mypy strict、全仓前端重写、数据库从 SQLite 迁移到 Postgres（本期只做评估与索引）。
+- 仓库内置模型价格/计费表：价格统一在 Langfuse 侧配置，仓库只上报 token 与 model 名。
 - 任何将密钥、生产凭据、真实行情数据写入仓库的行为。
 
 ---
 
 ## 8. 待评审问题
 
-1. 成本单价表由哪一层维护（仓库配置 vs 平台注入）？涉及是否允许仓库出现模型价格数据。
-2. 回测的"命中率"口径：按方向命中、按目标价命中还是按收益区间？需在 FEA-1 开工前定稿。
-3. 覆盖率门禁是两段上调（40→50→60）还是一次到 60，取决于 QA-6 清理节奏。
+1. 回测的"命中率"口径：按方向命中、按目标价命中还是按收益区间？需在 FEA-1 开工前定稿。
+2. 覆盖率门禁是两段上调（40→50→60）还是一次到 60，取决于 QA-6 清理节奏。
 
-> 已完成决策：指标出口定为**用户本地自建 Langfuse，走 OTLP**（不再评估 Prometheus `/metrics`）。
+> 已完成决策：① 指标出口定为**用户本地自建 Langfuse，走 OTLP**（不再评估 Prometheus `/metrics`）；② 模型价格统一在 **Langfuse 侧配置**，仓库只上报 token 与 model 名，不内置价格数据，金额成本以 Langfuse 计算结果为准。
