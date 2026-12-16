@@ -123,8 +123,11 @@ class Propagator:
         unchanged.
         """
         from tradingagents.observability.langfuse_tracing import with_tracing_callbacks
+        from tradingagents.observability.usage import with_usage_callbacks
 
-        effective_callbacks = with_tracing_callbacks(callbacks)
+        # Usage collection is always on: reports keep a local token audit even
+        # when Langfuse/OTLP tracing is disabled.
+        effective_callbacks = with_usage_callbacks(with_tracing_callbacks(callbacks))
 
         config = {"recursion_limit": self.max_recur_limit}
         if effective_callbacks:

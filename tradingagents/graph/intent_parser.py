@@ -18,26 +18,46 @@ _HORIZON_LABELS = {
 }
 
 
+def _traced_llm_invoke(llm: Any, messages: List[Any], **kwargs: Any) -> Any:
+    """Keep the observability import lazy so plain intent parsing stays cheap."""
+    from tradingagents.observability.calls import traced_llm_invoke
+
+    return traced_llm_invoke(llm, messages, **kwargs)
+
+
 def parse_intent(
     query: str,
     llm,
     fallback_ticker: Optional[str] = None,
+    *,
+    trace_name: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    model: Optional[str] = None,
+    usage_recorder: Any = None,
 ) -> Dict[str, Any]:
     """Parse natural language query into structured intent dict.
 
     Returns dict with keys: ticker, horizons, focus_areas, specific_questions, user_context, raw_query.
     Falls back gracefully to defaults if LLM output is unparseable.
+    The LLM call is wrapped in a named ``Intent Parser`` span so it joins the
+    analysis trace/session (job_id) in Langfuse.
     """
     config = get_config()
     system_msg = get_prompt("intent_parser_system", config=config)
     fallback_user_context = _extract_user_context_fallback(query)
 
     try:
-        result = llm.invoke(
+        result = _traced_llm_invoke(
+            llm,
             [
                 SystemMessage(content=system_msg),
                 HumanMessage(content=query),
-            ]
+            ],
+            span_name="Intent Parser",
+            trace_name=trace_name,
+            metadata=metadata,
+            model=model,
+            recorder=usage_recorder,
         )
         raw = result.content.strip()
         # Clean markdown code fences more robustly (handle potential whitespace/newlines)

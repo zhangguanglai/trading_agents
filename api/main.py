@@ -247,6 +247,12 @@ async def lifespan(app: FastAPI):
         loop.set_default_executor(new_default_executor)
         _default_executor = new_default_executor
         _log(f"Default asyncio executor set to {executor_workers} workers.")
+        try:
+            from tradingagents.observability.metrics import set_executor_queue_depth_source
+
+            set_executor_queue_depth_source(lambda: new_default_executor._work_queue.qsize())
+        except Exception as exc:
+            _log(f"Could not register executor queue depth metric: {exc}")
     except Exception as exc:
         _log(f"Could not configure default asyncio executor: {exc}")
 
@@ -278,6 +284,12 @@ async def lifespan(app: FastAPI):
     _executor.shutdown(wait=True)
     if new_default_executor is not None:
         new_default_executor.shutdown(wait=False)
+    try:
+        from tradingagents.observability.metrics import set_executor_queue_depth_source
+
+        set_executor_queue_depth_source(None)
+    except Exception:
+        pass
     _log("Executor shutdown complete.")
 
 

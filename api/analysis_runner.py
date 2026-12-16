@@ -13,7 +13,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional
 
-from api.database import get_db_ctx
+from api.database import UserDB, get_db_ctx
 from api.runtime_config import _build_runtime_config
 from api.schemas import AnalyzeRequest
 from api.services import report_service
@@ -30,6 +30,8 @@ from api.job_runtime import (
 from tradingagents.agents.utils.agent_states import current_tracker_var
 from tradingagents.graph.intent_parser import parse_intent as _parse_intent
 from tradingagents.graph.trading_graph import TradingAgentsGraph
+from tradingagents.observability.langfuse_tracing import hash_identifier
+from tradingagents.observability.metrics import record_analysis
 
 logger = logging.getLogger(__name__)
 _log = logger.info
@@ -247,6 +249,12 @@ async def _run_job(
                             "message": message,
                         },
                     )
+                    try:
+                        from api.services.observability_alert_service import get_slo_monitor
+
+                        get_slo_monitor().record_overtime()
+                    except Exception:
+                        pass
 
         if job_hard_timeout > 0 and not inner_task.done():
             remaining_seconds = max(
@@ -348,12 +356,15 @@ async def _run_job_inner(
     ) = _main_deps()
 
     job_start_t = time.time()
+    analysis_started = time.perf_counter()
+    analysis_status = "failed"
     # Normalize for logic but keep original for display
     display_name = request.symbol
     normalized_symbol = _normalize_symbol(request.symbol)
 
     # ── Step 0: Initialize report in DB (short-lived session) ──
     def _init_and_configure():
+        user_hash = None
         with get_db_ctx() as db:
             try:
                 report_service.init_report(
@@ -367,9 +378,16 @@ async def _run_job_inner(
                 db.commit()
             except Exception as e:
                 _log(f"CRITICAL: Failed to initialize report in DB: {e}")
-        return _build_runtime_config(request.config_overrides, user_id=user_id)
+            if user_id:
+                try:
+                    user = db.query(UserDB).filter(UserDB.id == user_id).first()
+                    if user is not None:
+                        user_hash = hash_identifier(user.email)
+                except Exception as e:
+                    _log(f"Could not resolve user hash for tracing: {e}")
+        return _build_runtime_config(request.config_overrides, user_id=user_id), user_hash
 
-    config = await asyncio.to_thread(_init_and_configure)
+    config, user_hash = await asyncio.to_thread(_init_and_configure)
 
     _set_job(job_id, status="running", started_at=_utcnow_iso(), symbol=normalized_symbol)
 
@@ -381,7 +399,9 @@ async def _run_job_inner(
     # Ensure request object uses the normalized symbol for internal logic
     request.symbol = normalized_symbol
     user_context_payload = _extract_request_user_context(request)
-    tracker = AgentProgressTracker(request.selected_analysts, job_id)
+    tracker = AgentProgressTracker(
+        request.selected_analysts, job_id, symbol=normalized_symbol, user_hash=user_hash
+    )
     _emit_job_event(job_id, "agent.snapshot", tracker.snapshot())
 
     try:
@@ -410,6 +430,7 @@ async def _run_job_inner(
                 "job.completed",
                 {"job_id": job_id, "decision": "DRY_RUN", "result": result},
             )
+            analysis_status = "completed"
             return
 
         _log(f"[Checkpoint] Job {job_id}: initializing TradingAgentsGraph for {normalized_symbol}")
@@ -447,7 +468,19 @@ async def _run_job_inner(
                 _log(f"[Checkpoint] Job {job_id}: parsing intent from query (no pre-parsed intent)")
                 try:
                     user_intent = await asyncio.to_thread(
-                        _parse_intent, request.query, graph.quick_thinking_llm, fallback_ticker=ticker
+                        lambda: _parse_intent(
+                            request.query,
+                            graph.quick_thinking_llm,
+                            fallback_ticker=ticker,
+                            trace_name=job_id,
+                            metadata={
+                                "symbol": ticker,
+                                "horizon": (request.horizons or ["short"])[0],
+                                "user_hash": user_hash,
+                            },
+                            model=config.get("quick_think_llm"),
+                            usage_recorder=tracker,
+                        )
                     )
                 except Exception as _intent_exc:
                     logger.error(
@@ -551,7 +584,14 @@ async def _run_job_inner(
                     },
                 )
                 # 每轮重置 tracker，前端进度条重新走一遍
-                h_tracker = AgentProgressTracker(horizon_analysts, job_id, horizon=horizon)
+                h_tracker = AgentProgressTracker(
+                    horizon_analysts,
+                    job_id,
+                    horizon=horizon,
+                    symbol=normalized_symbol,
+                    user_hash=user_hash,
+                    usage_aggregator=tracker,
+                )
                 _emit_job_event(job_id, "agent.snapshot", h_tracker.snapshot())
                 # 告知前端本轮参与的 analyst 即将开始
                 for analyst_key in ANALYST_ORDER:
@@ -746,6 +786,13 @@ async def _run_job_inner(
                     final_trade_decision=primary_r.get("final_trade_decision", ""),
                     fundamentals_report=primary_r.get("fundamentals_report", ""),
                     config=config,
+                    trace_name=job_id,
+                    metadata={
+                        "symbol": ticker,
+                        "horizon": (request.horizons or ["short"])[0],
+                        "user_hash": user_hash,
+                    },
+                    usage_recorder=tracker,
                 )
                 _log(f"[Checkpoint] Job {job_id}: structured extraction completed")
             except Exception as e:
@@ -789,6 +836,7 @@ async def _run_job_inner(
                             stop_loss_override=result["stop_loss_price"],
                             report_id=job_id,
                             analyst_traces=result.get("analyst_traces"),
+                            llm_usage=tracker.llm_usage_snapshot(),
                         )
                         save_db.commit()
 
@@ -824,6 +872,7 @@ async def _run_job_inner(
             )
             _log(f"Job completed successfully: {job_id}")
             _log(f"[Timer] TOTAL Job execution (dual_horizon) took {time.time() - job_start_t:.2f}s")
+            analysis_status = "completed"
             return
         # ── End dual-horizon path ─────────────────────────────────────────────
 
@@ -1001,6 +1050,9 @@ async def _run_job_inner(
                 selected_analysts=request.selected_analysts,
                 request_source=request_source,
                 thread_id=job_id,
+                job_id=job_id,
+                window=(request.horizons or ["short"])[0],
+                user_hash=user_hash,
             )
 
         if not final_state:
@@ -1024,6 +1076,9 @@ async def _run_job_inner(
                 final_trade_decision=result.get("final_trade_decision", ""),
                 fundamentals_report=result.get("fundamentals_report", ""),
                 config=config,
+                trace_name=job_id,
+                metadata={"symbol": normalized_symbol, "user_hash": user_hash},
+                usage_recorder=tracker,
             )
         except Exception as e:
             _log(f"Structured extraction failed (non-fatal): {e}")
@@ -1067,6 +1122,7 @@ async def _run_job_inner(
                             stop_loss_override=result["stop_loss_price"],
                             report_id=job_id,
                             analyst_traces=result.get("analyst_traces"),
+                            llm_usage=tracker.llm_usage_snapshot(),
                         )
                         save_db.commit()
                     except Exception:
@@ -1109,6 +1165,7 @@ async def _run_job_inner(
         )
         _log(f"Job completed successfully: {job_id}")
         _log(f"[Timer] TOTAL Job execution (single_horizon) took {time.time() - job_start_t:.2f}s")
+        analysis_status = "completed"
     except Exception as exc:
         err_msg = _humanize_analysis_error(f"{type(exc).__name__}: {exc}")
         _set_job(
@@ -1138,4 +1195,15 @@ async def _run_job_inner(
             {"job_id": job_id, "error": err_msg},
         )
     finally:
+        record_analysis(
+            analysis_status,
+            time.perf_counter() - analysis_started,
+            symbol=normalized_symbol,
+        )
+        try:
+            from api.services.observability_alert_service import record_job_outcome
+
+            record_job_outcome(analysis_status)
+        except Exception:
+            pass
         _shared_data_collector.evict(request.symbol, request.trade_date)

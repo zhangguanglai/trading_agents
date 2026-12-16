@@ -1,5 +1,6 @@
 import os
 import logging
+from typing import Any
 
 from .alpha_vantage_common import AlphaVantageRateLimitError
 from .config import get_config
@@ -144,6 +145,16 @@ def _is_hk_stock(symbol: str) -> bool:
     return symbol and symbol.strip().upper().endswith(".HK")
 
 
+def _record_provider_call(vendor: str, status: str, symbol: Any = None) -> None:
+    """Emit provider_call_total without letting metrics break data routing."""
+    try:
+        from tradingagents.observability.metrics import record_provider_call
+
+        record_provider_call(vendor, status, symbol=str(symbol) if symbol else None)
+    except Exception:
+        pass
+
+
 def route_to_vendor(method: str, *args, **kwargs):
     """Route method calls to provider implementations with fallback support."""
     category = get_category_for_method(method)
@@ -151,6 +162,7 @@ def route_to_vendor(method: str, *args, **kwargs):
     fallback_vendors = _resolve_vendor_chain(method, vendor_config)
     args_summary = _summarize_args(args, kwargs)
     last_exc = None
+    call_symbol = kwargs.get("symbol") or (args[0] if args else None)
     _trace(f"method={method} {args_summary} category={category} configured='{vendor_config}' chain={fallback_vendors}")
 
     # Check if this is an A-share only method called with HK stock
@@ -179,11 +191,13 @@ def route_to_vendor(method: str, *args, **kwargs):
     for vendor in fallback_vendors:
         provider = _registry.get(vendor)
         if provider is None:
+            _record_provider_call(vendor, "skip", call_symbol)
             _trace(f"method={method} {args_summary} vendor={vendor} status=skip reason=not-registered")
             continue
 
         impl_func = getattr(provider, method, None)
         if impl_func is None:
+            _record_provider_call(vendor, "skip", call_symbol)
             _trace(f"method={method} {args_summary} vendor={vendor} status=skip reason=not-implemented")
             continue
 
@@ -191,16 +205,20 @@ def route_to_vendor(method: str, *args, **kwargs):
             result = impl_func(*args, **kwargs)
             # None 表示数据不可用，继续尝试下一个 provider
             if result is None:
+                _record_provider_call(vendor, "fallback", call_symbol)
                 _trace(f"method={method} {args_summary} vendor={vendor} status=fallback reason=none-result")
                 continue
+            _record_provider_call(vendor, "hit", call_symbol)
             _trace(f"method={method} {args_summary} vendor={vendor} status=hit")
             return result
         except (AlphaVantageRateLimitError, NotImplementedError) as exc:
             last_exc = exc
+            _record_provider_call(vendor, "fallback", call_symbol)
             _trace(f"method={method} {args_summary} vendor={vendor} status=fallback reason={type(exc).__name__}: {exc}")
             continue
         except Exception as exc:
             last_exc = exc
+            _record_provider_call(vendor, "fallback", call_symbol)
             _trace(f"method={method} {args_summary} vendor={vendor} status=fallback reason={type(exc).__name__}: {exc}")
             continue
 

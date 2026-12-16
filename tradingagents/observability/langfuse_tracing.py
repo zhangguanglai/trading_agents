@@ -20,6 +20,7 @@ OpenTelemetry SDK and the LangChain callback bridge are imported lazily.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -50,6 +51,9 @@ _REDACTION_PATTERNS = (
     (re.compile(r"sk-[A-Za-z0-9_-]{8,}"), "<redacted-api-key>"),
     (re.compile(r"(?i)(authorization\s*[:=]\s*)\S+"), r"\1<redacted>"),
     (re.compile(r"(?i)(api[_-]?key\s*[:=]\s*)\S+"), r"\1<redacted>"),
+    # Never let an account identifier reach a span: trace metadata only carries
+    # the truncated hash produced by :func:`hash_identifier`.
+    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<redacted-email>"),
 )
 
 
@@ -144,6 +148,22 @@ def redact(text: str) -> str:
     for pattern, replacement in _REDACTION_PATTERNS:
         result = pattern.sub(replacement, result)
     return result
+
+
+def hash_identifier(value: Any, *, salt: Optional[str] = None) -> Optional[str]:
+    """Return a short, stable hash for a user identifier (email/user id).
+
+    The raw value never leaves this function: Langfuse trace metadata only gets
+    ``user_hash`` so operators can group runs per user without storing an email
+    address.  ``TA_OBSERVABILITY_USER_SALT`` is optional and only makes the hash
+    non-reversible across deployments; it is never required.
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    effective_salt = salt if salt is not None else os.getenv("TA_OBSERVABILITY_USER_SALT", "")
+    digest = hashlib.sha256(f"{effective_salt}:{text}".encode("utf-8")).hexdigest()
+    return digest[:16]
 
 
 def truncate(text: str, limit: int = _MAX_ATTRIBUTE_CHARS) -> str:
@@ -311,8 +331,14 @@ def build_callback_handler(
     trace_name: Optional[str] = None,
     metadata: Optional[Mapping[str, Any]] = None,
     capture_content: Optional[bool] = None,
+    span_name: Optional[str] = None,
 ) -> List[Any]:
-    """Build a LangChain callback handler list, or ``[]`` when tracing is off."""
+    """Build a LangChain callback handler list, or ``[]`` when tracing is off.
+
+    ``span_name`` overrides the root span name for graph-external calls (intent
+    parsing, structured extraction …) while ``trace_name`` still identifies the
+    Langfuse trace/session (the API ``job_id``).
+    """
     runtime = get_runtime()
     if runtime is None:
         return []
@@ -327,11 +353,21 @@ def build_callback_handler(
             trace_name=trace_name,
             metadata=metadata,
             capture_content=capture_content,
+            root_name=span_name,
         )
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("TradingAgents tracing handler skipped (%s)", type(exc).__name__)
         return []
     return [handler]
+
+
+def tracing_status(environ: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """Report whether tracing is active without exposing endpoints/headers."""
+    config = resolve_config(environ)
+    return {
+        "tracing": "on" if get_runtime(environ) is not None else "off",
+        "service_name": config.service_name,
+    }
 
 
 def with_tracing_callbacks(callbacks: Optional[List[Any]] = None) -> List[Any]:

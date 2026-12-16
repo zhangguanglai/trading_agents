@@ -17,6 +17,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from opentelemetry import context as otel_context
 from opentelemetry.trace import Status, StatusCode, set_span_in_context
 
+from .context import current_tracker
 from .langfuse_tracing import (
     TracerHandle,
     apply_trace_attributes,
@@ -24,6 +25,7 @@ from .langfuse_tracing import (
     serialize_for_span,
     truncate,
 )
+from .usage import extract_usage
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +38,7 @@ _TIER_DEEP = "deep"
 
 def _tracker() -> Any:
     """Read the API progress tracker from its context variable, if present."""
-    try:
-        from tradingagents.agents.utils.agent_states import current_tracker_var
-
-        return current_tracker_var.get()
-    except Exception:
-        return None
+    return current_tracker()
 
 
 def _node_name(serialized: Optional[Mapping[str, Any]], metadata: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -115,38 +112,7 @@ def _response_text(response: Any) -> str:
 
 
 def _extract_usage(response: Any) -> Dict[str, int]:
-    prompt: Optional[int] = None
-    completion: Optional[int] = None
-    total: Optional[int] = None
-
-    llm_output = getattr(response, "llm_output", None) or {}
-    if isinstance(llm_output, Mapping):
-        for key in ("token_usage", "usage"):
-            usage = llm_output.get(key)
-            if isinstance(usage, Mapping):
-                prompt = usage.get("prompt_tokens", usage.get("input_tokens", prompt))
-                completion = usage.get("completion_tokens", usage.get("output_tokens", completion))
-                total = usage.get("total_tokens", total)
-
-    for generation_list in getattr(response, "generations", None) or []:
-        for generation in generation_list:
-            message = getattr(generation, "message", None)
-            usage = getattr(message, "usage_metadata", None) or {}
-            if isinstance(usage, Mapping):
-                prompt = usage.get("input_tokens", prompt)
-                completion = usage.get("output_tokens", completion)
-                total = usage.get("total_tokens", total)
-
-    result: Dict[str, int] = {}
-    if prompt is not None:
-        result["input"] = int(prompt)
-    if completion is not None:
-        result["output"] = int(completion)
-    if total is None and prompt is not None and completion is not None:
-        total = int(prompt) + int(completion)
-    if total is not None:
-        result["total"] = int(total)
-    return result
+    return extract_usage(response)
 
 
 class LangfuseCallbackHandler(BaseCallbackHandler):
@@ -165,13 +131,17 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
         trace_name: Optional[str] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         capture_content: Optional[bool] = None,
+        root_name: Optional[str] = None,
     ) -> None:
         self._runtime = runtime
         self._trace_name = str(trace_name) if trace_name else None
         self._trace_metadata: Dict[str, Any] = dict(metadata or {})
+        self._root_name = str(root_name) if root_name else None
         self._capture_content = runtime.config.capture_content if capture_content is None else bool(capture_content)
         self._spans: Dict[str, Any] = {}
         self._root_run_id: Optional[str] = None
+        self._implicit_roots: Dict[str, Any] = {}
+        self._tiers: set = set()
         self._lock = threading.RLock()
 
     # ── public helper ──────────────────────────────────────────────────────
@@ -192,8 +162,14 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
             return None
         return self._spans.get(str(parent_run_id))
 
-    def _start_span(self, name: str, parent_run_id: Any, attributes: Optional[Mapping[str, Any]] = None) -> Any:
-        parent = self._parent_span(parent_run_id)
+    def _start_span(
+        self,
+        name: str,
+        parent_run_id: Any,
+        attributes: Optional[Mapping[str, Any]] = None,
+        parent_span: Any = None,
+    ) -> Any:
+        parent = parent_span or self._parent_span(parent_run_id)
         if parent is not None:
             context = set_span_in_context(parent)
         else:
@@ -215,6 +191,9 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
             return
         key = f"{tier}_model"
         with self._lock:
+            self._tiers.add(tier)
+            tiers = ",".join(sorted(self._tiers))
+            self._trace_metadata["model_tier"] = tiers
             if self._trace_metadata.get(key) == model:
                 return
             self._trace_metadata[key] = model
@@ -222,11 +201,13 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
         if root_span is not None:
             try:
                 root_span.set_attribute(f"langfuse.trace.metadata.{key}", model)
+                root_span.set_attribute("langfuse.trace.metadata.model_tier", tiers)
+                root_span.set_attribute("tradingagents.trace.model_tiers", tiers)
             except Exception:  # pragma: no cover - span already ended
                 pass
 
     def _ensure_trace_context(self, inputs: Any, metadata: Optional[Mapping[str, Any]]) -> None:
-        """Resolve job_id/window/symbol metadata before the root span is created."""
+        """Resolve job_id/symbol/horizon/user_hash before the root span is created."""
         meta = metadata or {}
         tracker = _tracker()
         if tracker is not None:
@@ -235,7 +216,14 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
                 self._trace_name = str(job_id)
             horizon = getattr(tracker, "horizon", None)
             if horizon:
+                self._trace_metadata.setdefault("horizon", str(horizon))
                 self._trace_metadata.setdefault("window", str(horizon))
+            symbol = getattr(tracker, "symbol", None)
+            if symbol:
+                self._trace_metadata.setdefault("symbol", str(symbol))
+            user_hash = getattr(tracker, "user_hash", None)
+            if user_hash:
+                self._trace_metadata.setdefault("user_hash", str(user_hash))
         if not self._trace_name:
             job_id = meta.get("job_id")
             if job_id:
@@ -249,6 +237,7 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
                 self._trace_metadata.setdefault("trade_date", str(trade_date))
             horizon = inputs.get("horizon")
             if horizon:
+                self._trace_metadata.setdefault("horizon", str(horizon))
                 self._trace_metadata.setdefault("window", str(horizon))
         self._trace_metadata.setdefault("service.name", self._runtime.config.service_name)
         if not self._trace_name:
@@ -275,7 +264,7 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
             if is_root:
                 self._ensure_trace_context(inputs, metadata)
                 self._root_run_id = str(run_id)
-                name = self.trace_name
+                name = self._root_name or self.trace_name
             else:
                 name = _node_name(serialized, metadata) or "chain"
             attributes = {"langfuse.observation.type": "span", "tradingagents.observation.kind": "chain"}
@@ -399,7 +388,21 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
             "gen_ai.operation.name": "chat",
             "gen_ai.request.model": model or "",
         }
-        span = self._start_span(name, parent_run_id, attributes)
+        parent_span = None
+        if parent_run_id is None and self._root_run_id is None and self._root_name:
+            # Graph-external LLM calls only emit LLM callbacks, so create the
+            # named root span here to keep the ``Intent Parser``/``Structured
+            # Extraction`` hierarchy visible in Langfuse.
+            self._ensure_trace_context({}, metadata)
+            parent_span = self._start_span(
+                self._root_name,
+                None,
+                {"langfuse.observation.type": "span", "tradingagents.observation.kind": "chain"},
+            )
+            self._root_run_id = f"implicit:{run_id}"
+            with self._lock:
+                self._implicit_roots[str(run_id)] = parent_span
+        span = self._start_span(name, parent_run_id, attributes, parent_span=parent_span)
         invocation = kwargs.get("invocation_params") or {}
         if isinstance(invocation, Mapping):
             temperature = invocation.get("temperature")
@@ -431,8 +434,20 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
                 span.set_attribute("langfuse.observation.output", _response_text(response))
             span.set_status(Status(StatusCode.OK))
             span.end()
+            self._finish_implicit_root(run_id)
         except Exception as exc:  # pragma: no cover
             logger.debug("on_llm_end tracing skipped: %s", type(exc).__name__)
+
+    def _finish_implicit_root(self, run_id: Any) -> None:
+        with self._lock:
+            root = self._implicit_roots.pop(str(run_id), None)
+        if root is not None:
+            try:
+                root.end()
+            except Exception:  # pragma: no cover - defensive
+                pass
+            self._root_run_id = None
+            self._runtime.force_flush()
 
     def on_llm_error(
         self,
@@ -449,6 +464,7 @@ class LangfuseCallbackHandler(BaseCallbackHandler):
                 return
             self._mark_error(span, error)
             span.end()
+            self._finish_implicit_root(run_id)
         except Exception as exc:  # pragma: no cover
             logger.debug("on_llm_error tracing skipped: %s", type(exc).__name__)
 

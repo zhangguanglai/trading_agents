@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -43,6 +44,7 @@ SCHEDULER_CONCURRENCY = int(os.getenv("SCHEDULER_CONCURRENCY", "3"))
 
 _semaphore: Optional[asyncio.Semaphore] = None
 _executor: Optional[ThreadPoolExecutor] = None
+_last_slo_check: float = 0.0
 
 # Hold references to fire-and-forget tasks so they are not garbage collected
 _background_tasks: set = set()
@@ -263,6 +265,41 @@ async def _run_scheduled_job(task: dict, trade_date: str):
         get_job_store().delete_job(job_id)
 
 
+async def _run_slo_checks() -> None:
+    """Periodically evaluate SLO thresholds and fan out alerts.
+
+    Disabled by default in development unless ``TA_SLO_ALERTS_ENABLED`` is set;
+    the same thresholds are exercised by ``scripts/observability_drill.py``.
+    """
+    global _last_slo_check
+    if os.getenv("TA_SLO_ALERTS_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return
+    interval = int(os.getenv("TA_SLO_CHECK_INTERVAL_SECONDS", "300"))
+    now = time.monotonic()
+    if now - _last_slo_check < interval:
+        return
+    _last_slo_check = now
+    try:
+        from api.services.observability_alert_service import (
+            evaluate_slo,
+            get_slo_monitor,
+            notify_alerts,
+            probe_healthz,
+        )
+
+        healthz_status, healthz_payload = await asyncio.to_thread(probe_healthz)
+        alerts = evaluate_slo(
+            get_slo_monitor(),
+            healthz_status=healthz_status,
+            healthz_payload=healthz_payload,
+        )
+        if alerts:
+            delivered = await asyncio.to_thread(notify_alerts, alerts)
+            _log(f"[Scheduler] SLO alerts delivered: {[item['kind'] for item in delivered]}")
+    except Exception as exc:
+        logger.warning("[Scheduler] SLO check failed: %s", type(exc).__name__)
+
+
 # ── Scheduler loop ───────────────────────────────────────────────────────────
 
 
@@ -281,6 +318,7 @@ async def _scheduler_loop():
     while True:
         write_scheduler_heartbeat()
         await asyncio.sleep(60)
+        await _run_slo_checks()
         try:
             now = datetime.now(tz=ZoneInfo("Asia/Shanghai"))
             today = now.strftime("%Y-%m-%d")

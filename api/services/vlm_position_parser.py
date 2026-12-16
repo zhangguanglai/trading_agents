@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Mapping, Optional
 
 from api.services.vlm_service import call_vlm
+from tradingagents.observability.calls import vlm_span
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +31,24 @@ POSITION_PROMPT = """你是一个股票截图解析助手。用户会上传券�
 def parse_position_image(
     image_bytes: bytes,
     content_type: str,
+    *,
+    trace_name: Optional[str] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """Parse a broker screenshot and return extracted positions."""
-    raw = call_vlm(image_bytes, POSITION_PROMPT, content_type)
+    with vlm_span(
+        "VLM Position Parser",
+        kind="span",
+        trace_name=trace_name,
+        metadata=metadata,
+    ):
+        raw = call_vlm(
+            image_bytes,
+            POSITION_PROMPT,
+            content_type,
+            trace_name=trace_name,
+            metadata=metadata,
+        )
     return _parse_response(raw)
 
 

@@ -9,9 +9,11 @@ from .langfuse_tracing import (
     TracingConfig,
     build_callback_handler,
     get_runtime,
+    hash_identifier,
     is_tracing_handler,
     resolve_config,
     tracing_callbacks,
+    tracing_status,
     with_tracing_callbacks,
 )
 
@@ -19,8 +21,10 @@ __all__ = [
     "TracingConfig",
     "build_callback_handler",
     "get_runtime",
+    "hash_identifier",
     "is_tracing_handler",
     "resolve_config",
     "tracing_callbacks",
+    "tracing_status",
     "with_tracing_callbacks",
 ]

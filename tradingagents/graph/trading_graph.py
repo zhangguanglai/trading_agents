@@ -245,6 +245,7 @@ class TradingAgentsGraph:
         thread_id: Optional[str] = None,
         job_id: Optional[str] = None,
         window: Optional[str] = None,
+        user_hash: Optional[str] = None,
     ):
         """Run the trading agents graph for a company on a specific date.
 
@@ -260,6 +261,8 @@ class TradingAgentsGraph:
             "symbol": company_name,
             "trade_date": str(trade_date),
             "window": window or "multi",
+            "horizon": window or "multi",
+            "user_hash": user_hash or "",
             "quick_model": self.config.get("quick_think_llm", ""),
             "deep_model": self.config.get("deep_think_llm", ""),
             "llm_provider": self.config.get("llm_provider", ""),

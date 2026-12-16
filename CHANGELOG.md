@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.6.0] - 2026-12-16
+
+### Added
+- **OBS-1 图外调用 tracing**：`Intent Parser`、`Structured Extraction`、`VLM Position Parser` / `VLM · <model>` span 统一进入分析 trace；in-memory exporter 测试覆盖名称与层级。
+- **OBS-2 trace 语义标准化**：`job_id` 作为 trace/session，元数据附 `symbol`、`horizon`、`model_tier`、`user_hash`；新增邮箱、`sk-*`、`Authorization` 脱敏用例。
+- **OBS-3 LLM 用量审计**：`reports` 表新增 `input_tokens` / `output_tokens` / `total_tokens` / `model_name`（Alembic `c7d9e1f2a3b4`）；不保存价格，成本由 Langfuse 按模型价格计算。
+- **OBS-4 观测接入文档**：新增 `guide/observability.md` 与 `.env.example` 的 OTEL 占位配置；`/readyz` 展示 `tracing=off/on`。
+- **OBS-5 OTLP 指标**：新增 MeterProvider + OTLPMetricExporter，上报 `analysis_total`、`analysis_duration_seconds`、`llm_tokens_total`、`provider_call_total`、`executor_queue_depth`；不引入 Prometheus 或 `/metrics`。
+- **OBS-6 SLO 告警**：成功率 <95%、`job.overtime` 突增、`/healthz` 503 三类告警复用企微/邮件，正文含 `job_id` 与 Langfuse 排查入口；新增离线演练脚本 `scripts/observability_drill.py`。
+
+### Changed
+- 版本号统一至 `0.6.0`。
+- **口径对齐（OBS-7）**：README 的 Agent 数量改为与代码一致的 15 个角色（默认 5 位分析师）、分析师维度 7 类；`ARCHITECTURE_v3.md` 的 `TA_JOB_TIMEOUT` 默认值从 900 修正为 1800，并说明 Alembic 已启用。
+
+### Notes
+- `v0.5.0` 曾记录"移除 alembic"；v0.6.0 因 OBS-3 迁移需求重新引入 Alembic，并保留启动期 SQLite 补列兜底。
+- 远端/CI 无法连通用户本地 Langfuse，OBS-1~6 的实例联通性验收需用户在本地完成。
+
 ## [v0.5.0] - 2026-03-22
 
 ### Engineering

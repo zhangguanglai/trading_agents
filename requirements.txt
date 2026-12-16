@@ -23,5 +23,6 @@ cryptography
 json-repair
 markdown
 langfuse>=3.0.0
+alembic>=1.14.0
 opentelemetry-sdk>=1.25.0
 opentelemetry-exporter-otlp-proto-http>=1.25.0

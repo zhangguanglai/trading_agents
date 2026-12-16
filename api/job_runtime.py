@@ -166,9 +166,26 @@ class AgentProgressTracker:
         "final_decision": "最终决策",
     }
 
-    def __init__(self, selected_analysts: List[str], job_id: str, horizon: Optional[str] = None):
+    def __init__(
+        self,
+        selected_analysts: List[str],
+        job_id: str,
+        horizon: Optional[str] = None,
+        symbol: Optional[str] = None,
+        user_hash: Optional[str] = None,
+        usage_aggregator: Optional["AgentProgressTracker"] = None,
+    ):
         self.job_id = job_id
         self.horizon = horizon
+        self.symbol = symbol
+        self.user_hash = user_hash
+        self._usage_aggregator = usage_aggregator
+        self._llm_usage: Dict[str, Any] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "models": [],
+        }
         self.selected_analysts = [a.lower() for a in selected_analysts]
         self.status: Dict[str, str] = {}
         self.start_times: Dict[str, float] = {}  # 记录每个 agent 开始时间
@@ -200,6 +217,34 @@ class AgentProgressTracker:
             agent = ANALYST_AGENT_NAMES[key]
             if key not in self.selected_analysts:
                 self.status[agent] = "skipped"
+
+    def record_llm_usage(self, model: Optional[str], usage: Any) -> None:
+        """Accumulate token usage for the report's local audit fields."""
+        if self._usage_aggregator is not None:
+            self._usage_aggregator.record_llm_usage(model, usage)
+            return
+        if not usage:
+            return
+        with self._lock:
+            self._llm_usage["input_tokens"] += int(usage.get("input") or 0)
+            self._llm_usage["output_tokens"] += int(usage.get("output") or 0)
+            total = usage.get("total")
+            self._llm_usage["total_tokens"] += int(
+                total if total is not None else int(usage.get("input") or 0) + int(usage.get("output") or 0)
+            )
+            if model and model not in self._llm_usage["models"]:
+                self._llm_usage["models"].append(str(model))
+
+    def llm_usage_snapshot(self) -> Dict[str, Any]:
+        if self._usage_aggregator is not None:
+            return self._usage_aggregator.llm_usage_snapshot()
+        with self._lock:
+            return {
+                "input_tokens": self._llm_usage["input_tokens"],
+                "output_tokens": self._llm_usage["output_tokens"],
+                "total_tokens": self._llm_usage["total_tokens"],
+                "models": list(self._llm_usage["models"]),
+            }
 
     def _emit_milestone(self, stage: str, summary: str = "") -> None:
         """发送用户可见的里程碑事件"""

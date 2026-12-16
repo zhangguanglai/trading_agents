@@ -5,7 +5,8 @@
 | 文档 | 内容 |
 |------|------|
 | [deployment.md](deployment.md) | 部署拓扑：单容器（默认）与分开部署（API/调度器/Redis）的角色配置、旧版镜像升级迁移、常用运维操作 |
-| [configuration.md](configuration.md) | 全部环境变量参考：核心 LLM、安全、任务超时、调度器、容器角色、存储、邮件、VLM、数据源、高级调优 |
+| [configuration.md](configuration.md) | 全部环境变量参考：核心 LLM、安全、任务超时、调度器、容器角色、存储、邮件、VLM、数据源、观测、高级调优 |
+| [observability.md](observability.md) | Langfuse/OTLP 接入：trace 语义、指标、脱敏、SLO 告警与本地演练 |
 
 快速上手：
 

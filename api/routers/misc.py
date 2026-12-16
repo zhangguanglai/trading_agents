@@ -81,6 +81,17 @@ def readyz(db: Session = Depends(get_db)):
     if os.getenv("TA_REQUIRE_SCHEDULER", "").strip().lower() in {"1", "true", "yes", "on"}:
         checks["scheduler"] = scheduler_heartbeat_status()
 
+    # Observability is informational only: tracing/metrics off must never make
+    # the API unready.  Exposes "tracing": "off" when no OTLP endpoint is set.
+    try:
+        from tradingagents.observability.langfuse_tracing import tracing_status
+        from tradingagents.observability.metrics import metrics_status
+
+        observability = {"status": "ok", **tracing_status(), **metrics_status()}
+    except Exception as exc:
+        observability = {"status": "ok", "tracing": "off", "metrics": "off", "error": type(exc).__name__}
+    checks["observability"] = observability
+
     is_ready = all(check["status"] == "ok" for check in checks.values())
     payload = {"status": "ok" if is_ready else "not_ready", "checks": checks}
     return JSONResponse(status_code=200 if is_ready else 503, content=payload)

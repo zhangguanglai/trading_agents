@@ -130,6 +130,14 @@ def _ensure_report_schema() -> None:
                 conn.execute(text("ALTER TABLE reports ADD COLUMN game_theory_report TEXT"))
             if "volume_price_report" not in columns:
                 conn.execute(text("ALTER TABLE reports ADD COLUMN volume_price_report TEXT"))
+            if "input_tokens" not in columns:
+                conn.execute(text("ALTER TABLE reports ADD COLUMN input_tokens INTEGER"))
+            if "output_tokens" not in columns:
+                conn.execute(text("ALTER TABLE reports ADD COLUMN output_tokens INTEGER"))
+            if "total_tokens" not in columns:
+                conn.execute(text("ALTER TABLE reports ADD COLUMN total_tokens INTEGER"))
+            if "model_name" not in columns:
+                conn.execute(text("ALTER TABLE reports ADD COLUMN model_name VARCHAR(255)"))
     except Exception as e:
         logger.error("Failed to ensure report schema: %s", e)
 
@@ -302,6 +310,12 @@ class ReportDB(Base):
     trader_investment_plan = Column(Text, nullable=True)
     final_trade_decision = Column(Text, nullable=True)
 
+    # Local LLM usage audit (tokens + model only; pricing lives in Langfuse)
+    input_tokens = Column(Integer, nullable=True)
+    output_tokens = Column(Integer, nullable=True)
+    total_tokens = Column(Integer, nullable=True)
+    model_name = Column(String(255), nullable=True)
+
     # Metadata
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     updated_at = Column(
@@ -335,6 +349,10 @@ class ReportDB(Base):
             "investment_plan": self.investment_plan,
             "trader_investment_plan": self.trader_investment_plan,
             "final_trade_decision": self.final_trade_decision,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_tokens": self.total_tokens,
+            "model_name": self.model_name,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

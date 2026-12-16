@@ -491,3 +491,52 @@ async def send_report_email_with_retry(user: "UserDB", report: "ReportDB", stock
     else:
         logger.error(f"[email_report] retry also failed for {user.email}")
     return ok
+
+
+def send_plain_email(to_addr: str, subject: str, body: str) -> bool:
+    """Send a plain-text operational alert with the existing SMTP settings.
+
+    Returns False (without raising) when SMTP or the recipient is not
+    configured, so an unreachable alert channel never breaks analysis.
+    """
+    recipient = str(to_addr or "").strip()
+    smtp_host = _get_env_alias(["MAIL_HOST", "MAIL_SERVER", "SMTP_HOST"]).strip()
+    if not recipient or not smtp_host:
+        logger.info("[email_alert] SMTP or recipient not configured, skipping alert email")
+        return False
+
+    smtp_port = int(_get_env_alias(["MAIL_PORT", "SMTP_PORT"]) or "587")
+    smtp_user = _get_env_alias(["MAIL_USER", "MAIL_USERNAME", "SMTP_USER"]).strip()
+    smtp_password = _get_env_alias(["MAIL_PASS", "MAIL_PASSWORD", "SMTP_PASSWORD"]).strip()
+    smtp_from = _get_env_alias(["MAIL_FROM", "SMTP_FROM"], smtp_user or "noreply@example.com").strip()
+    smtp_starttls = _get_env_alias(["MAIL_STARTTLS", "SMTP_TLS"], "1").strip().lower() not in (
+        "0",
+        "false",
+        "off",
+        "no",
+    )
+    smtp_ssl_tls = _get_env_alias(["MAIL_SSL", "MAIL_SSL_TLS"], "0").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = smtp_from
+    msg["To"] = recipient
+    msg.set_content(body)
+
+    try:
+        smtp_cls = smtplib.SMTP_SSL if smtp_ssl_tls else smtplib.SMTP
+        with smtp_cls(smtp_host, smtp_port, timeout=20) as server:
+            if smtp_starttls and not smtp_ssl_tls:
+                server.starttls()
+            if smtp_user:
+                server.login(smtp_user, smtp_password)
+            server.send_message(msg)
+        return True
+    except Exception as exc:
+        logger.error("[email_alert] failed to send alert email: %s", type(exc).__name__)
+        return False

@@ -121,6 +121,29 @@
 | `TA_SOCKET_DEFAULT_TIMEOUT` | `60` | 全局 socket 默认超时（秒），防止数据源库僵死占满线程池 |
 | `TA_DATA_FETCH_TIMEOUT` | `300` | 单次数据抓取超时（秒） |
 
+## LLM 观测与 SLO 告警（Langfuse / OTLP）
+
+完整接入步骤与验证清单见 [observability.md](observability.md)。未配置时为 no-op，`/readyz` 显示 `tracing=off`，不影响分析。
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `AGENTTEAMS_OTEL_ENABLED` | （空） | 观测总开关；不开即为 no-op |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | （空） | trace 端点占位：`http://<langfuse-host>/api/public/otel/v1/traces` |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | （空） | 指标端点占位：`http://<langfuse-host>/api/public/otel/v1/metrics`；缺省时由 `OTEL_EXPORTER_OTLP_ENDPOINT` 补 `/v1/metrics` |
+| `OTEL_EXPORTER_OTLP_HEADERS` | （空） | Langfuse 认证头，仅由环境注入，不入库 |
+| `OTEL_SERVICE_NAME` | `tradingagents` | 服务名 |
+| `TA_OBSERVABILITY_EXPORT_TIMEOUT_MS` | `5000` | OTLP 导出超时（毫秒） |
+| `TA_OBSERVABILITY_METRICS_INTERVAL_MS` | `15000` | 指标导出间隔（毫秒） |
+| `TA_OBSERVABILITY_USER_SALT` | （空） | `user_hash` 可选盐 |
+| `TA_LANGFUSE_TRACE_URL_TEMPLATE` | （空） | 告警中的排查入口模板，`{job_id}` 占位 |
+| `TA_SLO_ALERTS_ENABLED` | （空） | 开启成功率 / overtime / healthz 告警 |
+| `TA_SLO_CHECK_INTERVAL_SECONDS` | `300` | 告警检查间隔 |
+| `TA_ALERT_WECOM_WEBHOOK` | （空） | 运维告警企微机器人 |
+| `TA_ALERT_EMAIL_TO` | （空） | 运维告警收件人，复用 `MAIL_*` |
+| `TA_ALERT_HEALTHZ_URL` | `http://127.0.0.1:8000/healthz` | 调度器探测的健康检查地址 |
+
+> 模型价格只在 Langfuse 侧配置；仓库与数据库只保存 token 与模型名。
+
 ## 高级调优（普通用户无需修改）
 
 | 变量 | 默认值 | 说明 |

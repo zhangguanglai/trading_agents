@@ -98,6 +98,10 @@ def extract_structured_data(
     final_trade_decision: str,
     fundamentals_report: str = "",
     config: Optional[Dict[str, Any]] = None,
+    *,
+    trace_name: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    usage_recorder: Any = None,
 ) -> Optional[StructuredReport]:
     """Use LLM structured output to extract key data from report text."""
     if not final_trade_decision:
@@ -110,10 +114,12 @@ def extract_structured_data(
     try:
         from langchain_core.messages import HumanMessage
         from tradingagents.llm_clients import create_llm_client
+        from tradingagents.observability.calls import traced_llm_invoke
 
+        model = config.get("quick_think_llm", "gpt-4o-mini")
         client = create_llm_client(
             provider=config.get("llm_provider", "openai"),
-            model=config.get("quick_think_llm", "gpt-4o-mini"),
+            model=model,
             base_url=config.get("backend_url"),
             api_key=config.get("api_key"),
         )
@@ -131,7 +137,15 @@ def extract_structured_data(
             "5. key_metrics：最多6条关键财务/估值指标，每条包含名称、值（含单位）、优劣（good/neutral/bad）"
         )
 
-        response = llm.invoke([HumanMessage(content=prompt)])
+        response = traced_llm_invoke(
+            llm,
+            [HumanMessage(content=prompt)],
+            span_name="Structured Extraction",
+            trace_name=trace_name,
+            metadata=metadata,
+            model=model,
+            recorder=usage_recorder,
+        )
         raw = response.content if hasattr(response, "content") else str(response)
         parsed = json_repair.loads(raw)
         result = StructuredReport(**parsed)
@@ -385,14 +399,27 @@ def create_report(
     target_price_override: Optional[float] = None,
     stop_loss_override: Optional[float] = None,
     report_id: Optional[str] = None,  # If provided, update existing
+    llm_usage: Optional[Dict[str, Any]] = None,
 ) -> ReportDB:
-    """Create or finalize a report."""
+    """Create or finalize a report.
+
+    ``llm_usage`` stores token counts and model names for local audit only.
+    No price or cost data is written to the repository; Langfuse owns pricing.
+    """
     resolved = resolve_report_fields(
         result_data=result_data,
         confidence_override=confidence_override,
         target_price_override=target_price_override,
         stop_loss_override=stop_loss_override,
     )
+    usage = llm_usage or {}
+    usage_models = usage.get("models") or []
+    usage_fields = {
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "total_tokens": usage.get("total_tokens"),
+        "model_name": (",".join(str(model) for model in usage_models) or None),
+    }
 
     now = datetime.now(timezone.utc)
 
@@ -427,6 +454,8 @@ def create_report(
         db_report.investment_plan = resolved["investment_plan"]
         db_report.trader_investment_plan = resolved["trader_investment_plan"]
         db_report.final_trade_decision = resolved["final_trade_decision"]
+        for field_name, value in usage_fields.items():
+            setattr(db_report, field_name, value)
         db_report.updated_at = now
     else:
         # Create new
@@ -456,6 +485,10 @@ def create_report(
             investment_plan=resolved["investment_plan"],
             trader_investment_plan=resolved["trader_investment_plan"],
             final_trade_decision=resolved["final_trade_decision"],
+            input_tokens=usage_fields["input_tokens"],
+            output_tokens=usage_fields["output_tokens"],
+            total_tokens=usage_fields["total_tokens"],
+            model_name=usage_fields["model_name"],
             created_at=now,
             updated_at=now,
         )

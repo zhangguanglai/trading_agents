@@ -227,7 +227,7 @@ FastAPI 事件循环（单进程）
 
 | 机制 | 默认值 | 位置 |
 |---|---|---|
-| Job 超时 | 900s（`TA_JOB_TIMEOUT`） | `job_runtime._JOB_TIMEOUT` |
+| Job 超时 | 1800s 软提醒 / 7200s 硬终止（`TA_JOB_TIMEOUT` / `TA_JOB_HARD_TIMEOUT`） | `job_runtime._JOB_TIMEOUT` |
 | 线程池 | 4（`TA_MAX_WORKERS`） | `main._executor` |
 | 调度并发 | 3（`SCHEDULER_CONCURRENCY`） | `scheduler/main.py` |
 | 图递归上限 | 100 | `propagation.max_recur_limit` |
@@ -424,7 +424,7 @@ ScheduledAnalysis
 |---|---|
 | SQLite 写并发 | 短会话 + 写操作快速提交；避免在线程池中长时间持有连接 |
 | 会话泄漏 | 统一 `get_db_ctx()` 上下文管理器，自动关闭 |
-| 表结构演进 | 启动期 `_ensure_*_schema` 做增量补列，不引入迁移框架 |
+| 表结构演进 | Alembic 基线 + 增量迁移（`migrations/`）；启动期 `_ensure_*_schema` 仍为 SQLite 兜底补列 |
 | 凭证迁移 | 启动期一次性迁移（哈希化 / 重加密），幂等 |
 | 数据保留 | 当前无自动清理，报告随库增长；建议后续按 `created_at` 归档 |
 
@@ -470,7 +470,9 @@ ScheduledAnalysis
 | `DATABASE_URL` | `sqlite:///./tradingagents.db` | 数据库连接串 |
 | `REDIS_URL` | 空 | 设置后启用 Redis JobStore |
 | `TA_APP_SECRET_KEY` | 内置默认（不安全） | JWT 签名与凭证加密 |
-| `TA_JOB_TIMEOUT` | `900` | 单任务超时秒数 |
+| `TA_JOB_TIMEOUT` | `1800` | 软期限（秒），到期发 `job.overtime` 提醒但继续运行；`TA_JOB_HARD_TIMEOUT` 默认 `7200` 秒后终止 |
+| `AGENTTEAMS_OTEL_ENABLED` | 空（off） | Langfuse/OTLP 观测总开关；未配置时 no-op，`/readyz` 显示 `tracing=off` |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | 空 | 自建 Langfuse OTLP 端点（占位符），详见 `guide/observability.md` |
 | `TA_MAX_WORKERS` | `4` | 线程池上限 |
 | `SCHEDULER_CONCURRENCY` | `3` | 调度器并发任务数 |
 | `CORS_ALLOW_ORIGINS` | 本地 5173/5174/5175 | 跨域白名单 |
