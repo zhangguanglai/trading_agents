@@ -17,7 +17,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import HTTPException
 
 from api.database import UserDB
+from api.job_queue import PersistentJobQueue
 from api.job_store import get_job_store as _new_job_store
+from api.schemas import AnalyzeRequest
+from api import task_service
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,116 @@ def get_job_store():
     if _job_store_instance is None:
         _job_store_instance = _new_job_store()
     return _job_store_instance
+
+
+# ── Persistent queue + dispatch ─────────────────────────────────────────────
+
+_job_queue_instance: Optional[PersistentJobQueue] = None
+
+# Hold references to running job tasks so cancellation can target them.
+_job_tasks: Dict[str, asyncio.Task] = {}
+
+
+def _register_job_task(job_id: str, task: asyncio.Task) -> None:
+    _job_tasks[job_id] = task
+
+    def _cleanup(_t: asyncio.Task) -> None:
+        if _job_tasks.get(job_id) is _t:
+            _job_tasks.pop(job_id, None)
+
+    task.add_done_callback(_cleanup)
+
+
+def enqueue_job(job_id: str, coro) -> bool:
+    """Claim a persisted job and schedule its runner coroutine.
+
+    Claiming first makes submission and queue pickup mutually exclusive: if the
+    queue already grabbed the job, this returns False and the coroutine is
+    closed instead of double-running the analysis.
+    """
+    try:
+        claimed = task_service.claim_job(job_id)
+    except Exception:  # pragma: no cover - degraded mode without DB
+        logger.warning("Could not claim job %s before dispatch", job_id, exc_info=True)
+        claimed = True
+    if not claimed:
+        coro.close()
+        return False
+    task = _create_tracked_task(coro, label=f"Job {job_id}")
+    _register_job_task(job_id, task)
+    return True
+
+
+def cancel_job_task(job_id: str) -> bool:
+    """Cancel the in-process asyncio task for a job, if this process owns it."""
+    task = _job_tasks.get(job_id)
+    if task is None or task.done():
+        return False
+    task.cancel()
+    return True
+
+
+def _dispatch_persisted_job(job_id: str) -> bool:
+    """Rebuild a job's request from its parameter snapshot and start it."""
+    import api.main as _main
+
+    job = task_service.load_job(job_id)
+    if not job:
+        return False
+    params = job.get("params") or {}
+    kind = params.get("kind") if isinstance(params, dict) else None
+    if kind == "scheduled":
+        task_snapshot = params.get("task") or {}
+        requested_date = params.get("requested_trade_date") or job.get("trade_date") or ""
+        coro = _main._run_manual_trigger(task_snapshot, requested_date, job_id)
+    else:
+        request_payload = params.get("request") if isinstance(params, dict) else None
+        if not isinstance(request_payload, dict):
+            return False
+        try:
+            request = AnalyzeRequest(**request_payload)
+        except Exception:
+            logger.warning("Invalid parameter snapshot for job %s", job_id, exc_info=True)
+            return False
+        coro = _main._run_job(
+            job_id,
+            request,
+            True,
+            True,
+            job.get("user_id"),
+            job.get("request_source") or "api",
+        )
+    task = _create_tracked_task(coro, label=f"Job {job_id}")
+    _register_job_task(job_id, task)
+    return True
+
+
+def dispatch_job(job_id: str) -> bool:
+    """Claim a persisted job and run it from its snapshot (retry/recovery)."""
+    job = task_service.load_job(job_id)
+    if not job or not job.get("params"):
+        return False
+    try:
+        if not task_service.claim_job(job_id):
+            return False
+    except Exception:  # pragma: no cover - degraded mode without DB
+        logger.warning("Could not claim job %s before retry", job_id, exc_info=True)
+    return _dispatch_persisted_job(job_id)
+
+
+def get_job_queue() -> PersistentJobQueue:
+    global _job_queue_instance
+    if _job_queue_instance is None:
+        _job_queue_instance = PersistentJobQueue(_dispatch_persisted_job)
+    return _job_queue_instance
+
+
+async def start_job_queue() -> None:
+    await get_job_queue().start()
+
+
+async def stop_job_queue() -> None:
+    await get_job_queue().stop()
 
 
 # Hold references to fire-and-forget tasks so they are not garbage collected
@@ -72,14 +185,27 @@ def _set_job(job_key: str, **kwargs) -> None:
     # we must strip it from kwargs to avoid a "got multiple values" TypeError.
     # _get_job() always injects job_id back into the returned dict.
     kwargs.pop("job_id", None)
-    get_job_store().set_job(job_key, **kwargs)
+    # All state mutations flow through the task service: it validates the
+    # transition, persists the row, and mirrors the job store.  Illegal
+    # transitions raise InvalidJobTransition on purpose.
+    task_service.apply_update(job_key, **kwargs)
 
 
 def _get_job(job_key: str) -> Dict[str, Any]:
-    d = get_job_store().get_job(job_key)
-    if d:
-        d.setdefault("job_id", job_key)
-    return d
+    store_job = get_job_store().get_job(job_key)
+    persisted: Dict[str, Any] = {}
+    if not store_job or not store_job.get("created_at") or not store_job.get("symbol"):
+        # The store is per-process and cleared on restart; recovered jobs may
+        # only have a partial mirror, so fill the gaps from the persisted row.
+        persisted = task_service.load_job_view(job_key) or {}
+    merged = dict(persisted)
+    for key, value in store_job.items():
+        if value is None and merged.get(key) is not None:
+            continue
+        merged[key] = value
+    if merged:
+        merged.setdefault("job_id", job_key)
+    return merged
 
 
 def _emit_job_event(job_id: str, event: str, data: Dict[str, Any]) -> None:
@@ -209,6 +335,9 @@ class AgentProgressTracker:
             self._completed_stages.add(stage)
 
         title = self.STAGE_TITLES.get(stage, stage)
+        # Persist coarse progress alongside the SSE milestone so polling clients
+        # (and API restarts) see how far the job got.
+        task_service.mark_phase(self.job_id, stage)
         _emit_job_event(
             self.job_id,
             "agent.milestone",

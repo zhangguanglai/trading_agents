@@ -1,50 +1,100 @@
-"""Job status / result / event-stream router."""
+"""Job status / result / event-stream / retry / cancel router."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
-from fastapi.responses import StreamingResponse
+from typing import Any, Dict
 
-from api.database import UserDB
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+
+from api import task_service
+from api.database import UserDB, get_db
 from api.dependencies import _require_api_user
-from api.main import JobStatusResponse, _require_job_owner, _stream_job_events
+from api.job_state import (
+    InvalidJobTransition,
+    JobNotFoundError,
+    MissingJobSnapshotError,
+    STATUS_VALUES,
+)
+from api.main import (
+    JobStatusResponse,
+    _get_job,
+    _require_job_owner,
+    _stream_job_events,
+    cancel_job_task,
+    dispatch_job,
+)
+from api.services import report_service
 
 router = APIRouter(tags=["jobs"])
 
 
-@router.get("/v1/jobs/{job_id}", response_model=JobStatusResponse)
-def get_job_status(job_id: str, current_user: UserDB = Depends(_require_api_user)) -> JobStatusResponse:
-    job = _require_job_owner(job_id, current_user)
+def _status_response(job: Dict[str, Any]) -> JobStatusResponse:
+    status = str(job.get("status") or "pending")
+    if status not in STATUS_VALUES:
+        status = "pending"
+    error_message = job.get("error_message") or job.get("error")
     return JobStatusResponse(
-        job_id=job["job_id"],
-        status=job["status"],
-        created_at=job["created_at"],
+        job_id=str(job.get("job_id") or ""),
+        status=status,  # type: ignore[arg-type]
+        created_at=str(job.get("created_at") or ""),
         started_at=job.get("started_at"),
         finished_at=job.get("finished_at"),
-        symbol=job["symbol"],
-        trade_date=job["trade_date"],
-        error=job.get("error"),
+        symbol=str(job.get("symbol") or ""),
+        trade_date=str(job.get("trade_date") or ""),
+        error=error_message,
         overtime=bool(job.get("overtime", False)),
         overtime_at=job.get("overtime_at"),
         waiting_ahead_count=job.get("waiting_ahead_count"),
         scheduled_running_count=job.get("scheduled_running_count"),
         scheduled_concurrency_limit=job.get("scheduled_concurrency_limit"),
+        phase=job.get("phase"),
+        progress=int(job.get("progress") or 0),
+        error_code=job.get("error_code"),
+        error_message=error_message,
+        retry_count=int(job.get("retry_count") or 0),
+        max_retries=int(job.get("max_retries") or 0),
+        retryable=bool(job.get("retryable")),
+        next_retry_at=job.get("next_retry_at"),
+        can_retry=bool(job.get("can_retry")) or status in ("failed", "cancelled"),
     )
 
 
+@router.get("/v1/jobs/{job_id}", response_model=JobStatusResponse)
+def get_job_status(job_id: str, current_user: UserDB = Depends(_require_api_user)) -> JobStatusResponse:
+    job = _require_job_owner(job_id, current_user)
+    return _status_response(job)
+
+
 @router.get("/v1/jobs/{job_id}/result")
-def get_job_result(job_id: str, current_user: UserDB = Depends(_require_api_user)):
+def get_job_result(
+    job_id: str,
+    current_user: UserDB = Depends(_require_api_user),
+    db: Session = Depends(get_db),
+):
     job = _require_job_owner(job_id, current_user)
     if job["status"] != "completed":
-        from fastapi import HTTPException
-
         raise HTTPException(status_code=409, detail=f"job status is {job['status']}")
+    result = job.get("result")
+    decision = job.get("decision")
+    finished_at = job.get("finished_at")
+    if result is None:
+        # After a process restart the in-memory result is gone; the report row
+        # written with report_id == job_id is the durable copy.
+        report = report_service.get_report(db, job_id)
+        if report is not None:
+            result = report.result_data
+            decision = decision or report.decision
+            finished_at = finished_at or (
+                report.updated_at.isoformat() if getattr(report, "updated_at", None) else None
+            )
     return {
         "job_id": job_id,
         "status": job["status"],
-        "decision": job.get("decision"),
-        "result": job.get("result"),
-        "finished_at": job.get("finished_at"),
+        "decision": decision,
+        "result": result,
+        "finished_at": finished_at,
     }
 
 
@@ -56,3 +106,40 @@ def stream_job_events(job_id: str, current_user: UserDB = Depends(_require_api_u
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/v1/jobs/{job_id}/retry", response_model=JobStatusResponse)
+def retry_job(job_id: str, current_user: UserDB = Depends(_require_api_user)) -> JobStatusResponse:
+    """Manually retry a failed/cancelled job from its persisted snapshot.
+
+    Retrying reuses the same ``job_id``, so the report row (and every downstream
+    notification keyed by it) is updated in place instead of duplicated.
+    """
+    _require_job_owner(job_id, current_user)
+    try:
+        task_service.request_retry(job_id)
+    except JobNotFoundError:
+        raise HTTPException(status_code=404, detail="job not found")
+    except MissingJobSnapshotError:
+        raise HTTPException(status_code=409, detail="任务缺少参数快照，无法重试，请重新提交分析")
+    except InvalidJobTransition as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if not dispatch_job(job_id):
+        raise HTTPException(status_code=409, detail="任务重新分派失败，请稍后重试")
+    return _status_response(_get_job(job_id))
+
+
+@router.post("/v1/jobs/{job_id}/cancel", response_model=JobStatusResponse)
+def cancel_job(job_id: str, current_user: UserDB = Depends(_require_api_user)) -> JobStatusResponse:
+    """Cancel a pending/running job (terminal ``cancelled`` state)."""
+    job = _require_job_owner(job_id, current_user)
+    if job.get("status") == "cancelled":
+        return _status_response(_get_job(job_id))
+    try:
+        task_service.cancel_job(job_id)
+    except JobNotFoundError:
+        raise HTTPException(status_code=404, detail="job not found")
+    except InvalidJobTransition as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    cancel_job_task(job_id)
+    return _status_response(_get_job(job_id))
