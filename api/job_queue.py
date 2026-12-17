@@ -58,7 +58,7 @@ class PersistentJobQueue:
         self._poll_interval = (
             poll_interval if poll_interval is not None else _env_float("TA_JOB_QUEUE_POLL_SECONDS", 5.0)
         )
-        self._batch_size = batch_size if batch_size is not None else _env_int("TA_JOB_QUEUE_BATCH_SIZE", 20)
+        self._batch_size = batch_size if batch_size is not None else _env_int("TA_JOB_QUEUE_BATCH_SIZE", 5)
         self._task: Optional[asyncio.Task] = None
         self._wake: Optional[asyncio.Event] = None
         self._stopping = False

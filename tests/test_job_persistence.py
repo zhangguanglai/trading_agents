@@ -424,6 +424,12 @@ def test_dispatch_failure_marks_job_failed_without_snapshot(env):
 
 def test_running_without_lease_is_recoverable(env):
     task_service.apply_update("job-null-lease", status="running", symbol="600519.SH")
+    # Simulate a legacy row persisted before leases were stamped.
+    with env.ctx() as db:
+        db.query(JobDB).filter(JobDB.id == "job-null-lease").update(
+            {"lease_owner": None, "lease_expires_at": None}, synchronize_session=False
+        )
+        db.commit()
     row = _row(env, "job-null-lease")
     assert row.lease_expires_at is None
     assert task_service.requeue_stale_running(owner="worker-x") == ["job-null-lease"]
@@ -499,6 +505,104 @@ def test_jobs_table_indexes(env):
     names = {index["name"] for index in inspect(env.engine).get_indexes("jobs")}
     assert "ix_jobs_status_next_retry_at" in names
     assert "ix_jobs_id" not in names
+
+
+# ── Scheduler path must not be reclaimed by the API queue ───────────────────
+
+
+def test_scheduler_job_survives_real_queue_tick_and_writes_report(env):
+    """Regression: scheduler-started jobs are not reclaimed as orphans."""
+    job_id = "sched-live-demo"
+    task_snapshot = {"id": "task-1", "user_id": "user-1", "symbol": "600519.SH", "horizon": "short"}
+    task_service.create_job(
+        job_id,
+        user_id="user-1",
+        symbol="600519.SH",
+        trade_date="2026-01-05",
+        params={"kind": "scheduled", "task": task_snapshot, "requested_trade_date": "2026-01-05"},
+        request_source="scheduler",
+    )
+    scheduler_owner = task_service.process_owner()
+    assert (
+        task_service.claim_job(job_id, owner=scheduler_owner, lease_ttl=task_service.scheduler_lease_seconds()) is True
+    )
+    # analysis_runner marks the job running again at the start of the workflow.
+    task_service.apply_update(job_id, status="running", phase="initializing", progress=5)
+
+    row = _row(env, job_id)
+    assert row.lease_owner == scheduler_owner
+    assert row.lease_expires_at > _utcnow()
+    assert row.params["kind"] == "scheduled"
+
+    # Real persistent-queue tick from another container (different owner).
+    queue = PersistentJobQueue(lambda dispatched_id: True, owner="api-container")
+    assert asyncio.run(queue.tick()) == 0
+
+    row = _row(env, job_id)
+    assert row.status == "running"
+    assert row.error_code is None
+    events = [e["event"] for e in task_service.list_job_events(job_id)]
+    assert "job.requeued" not in events
+    assert "job.failed" not in events
+    assert task_service.is_job_running(job_id, owner=scheduler_owner) is True
+
+    # The report write guard accepts the live scheduler job and persists.
+    with env.ctx() as db:
+        report_service.init_report(db, report_id=job_id, symbol="600519.SH", trade_date="2026-01-05")
+        analysis_runner._assert_job_running_sync(db, job_id)
+        report_service.create_report(
+            db=db,
+            symbol="600519.SH",
+            trade_date="2026-01-05",
+            decision="BUY",
+            result_data={"final_trade_decision": "结论：买入"},
+            report_id=job_id,
+        )
+        db.commit()
+        report = report_service.get_report(db, job_id)
+    assert report is not None and report.status == "completed"
+
+
+def test_bootstrap_running_row_is_leased_and_survives_queue_tick(env):
+    task_service.apply_update("boot-live", status="running", symbol="600519.SH")
+    row = _row(env, "boot-live")
+    assert row.lease_owner == task_service.process_owner()
+    assert row.lease_expires_at is not None
+
+    queue = PersistentJobQueue(lambda dispatched_id: True, owner="api-container")
+    asyncio.run(queue.tick())
+    assert _row(env, "boot-live").status == "running"
+
+
+def test_scheduler_entrypoint_creates_claimed_leased_job(env, monkeypatch):
+    """Runs the real scheduler entrypoint with the analysis stub."""
+    from scheduler import main as scheduler_main
+
+    captured: Dict[str, str] = {}
+
+    async def fake_run_once(task, requested_trade_date, job_id, *, mark_schedule_run):
+        captured["job_id"] = job_id
+        captured["mark_schedule_run"] = str(mark_schedule_run)
+
+    monkeypatch.setattr(scheduler_main, "_run_scheduled_analysis_once", fake_run_once)
+    task = {"id": "task-1", "user_id": "user-1", "symbol": "600519.SH", "horizon": "short"}
+
+    asyncio.run(scheduler_main._run_scheduled_job(task, "2026-01-05"))
+
+    job_id = captured["job_id"]
+    row = _row(env, job_id)
+    assert row.status == "running"
+    assert row.lease_owner == task_service.process_owner()
+    assert row.lease_expires_at > _utcnow()
+    assert row.params["kind"] == "scheduled"
+
+    # The API queue (different owner) must leave the live scheduler job alone.
+    queue = PersistentJobQueue(lambda dispatched_id: True, owner="api-container")
+    assert asyncio.run(queue.tick()) == 0
+    row = _row(env, job_id)
+    assert row.status == "running"
+    assert row.error_code is None
+    assert task_service.is_job_running(job_id, owner=task_service.process_owner()) is True
 
 
 # ── M1: cancelled jobs cannot be overwritten by late completion ─────────────

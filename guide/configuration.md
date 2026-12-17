@@ -59,10 +59,10 @@
 | `TA_JOB_MAX_RETRIES` | `2` | 自动重试上限。仅 `NETWORK_ERROR` / `RATE_LIMITED` / `PROVIDER_OVERLOADED` 会重试，`0` 关闭自动重试 |
 | `TA_JOB_RETRY_BASE_SECONDS` | `30` | 指数退避基数（秒）：第 n 次重试等待 `base * 2^(n-1)` |
 | `TA_JOB_RETRY_MAX_SECONDS` | `300` | 单次重试等待上限（秒） |
-| `TA_JOB_LEASE_SECONDS` | `120` | 进程租约时长（秒）。进程崩溃后，租约过期的 `running` 任务会被持久队列回收重跑 |
+| `TA_JOB_LEASE_SECONDS` | `120` | API 进程租约时长（秒）。进程崩溃后，租约过期的 `running` 任务会被持久队列回收重跑。调度器任务使用「`TA_JOB_HARD_TIMEOUT` + 600s」的长租约，因为调度器不发心跳 |
 | `TA_JOB_QUEUE_POLL_SECONDS` | `5` | 持久队列轮询间隔（秒） |
-| `TA_JOB_QUEUE_BATCH_SIZE` | `20` | 持久队列单轮最多领取的任务数 |
-| `TA_JOB_OWNER` | 进程自动生成 | 覆盖写入 `jobs.lease_owner` 的进程标识，仅用于调试多进程租约 |
+| `TA_JOB_QUEUE_BATCH_SIZE` | `5` | 持久队列单轮最多领取的任务数。重启时队列会立即唤醒最多该数量的到期任务（惊群风险）；多副本部署应调低，使其与模型/数据源并发能力匹配，而不是依赖 `TA_MAX_WORKERS`（后者只是 API 内部线程池，不是分析并发上限） |
+| `TA_JOB_OWNER` | 进程自动生成（pid+随机串） | 覆盖写入 `jobs.lease_owner` 的进程标识。每个进程必须唯一；split Compose 不要把该变量写进共享 `.env`，否则两个容器会互相认为任务归属自己 |
 
 ## 调度器
 

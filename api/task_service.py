@@ -72,6 +72,20 @@ def lease_seconds() -> int:
     return max(1, _env_int("TA_JOB_LEASE_SECONDS", 120))
 
 
+def scheduler_lease_seconds() -> int:
+    """Lease for jobs executed outside the heartbeating queue (scheduler).
+
+    The scheduler runs one analysis per job without a lease heartbeat, so its
+    lease must cover the whole possible lifetime; otherwise the API queue would
+    reclaim a live job after ``TA_JOB_LEASE_SECONDS`` and fail it for a missing
+    snapshot.  ``TA_JOB_HARD_TIMEOUT`` is the upper bound of a run.
+    """
+    hard_timeout = _env_int("TA_JOB_HARD_TIMEOUT", 7200)
+    if hard_timeout <= 0:
+        hard_timeout = 24 * 3600
+    return max(lease_seconds(), hard_timeout + 600)
+
+
 def retry_base_seconds() -> int:
     return _env_int("TA_JOB_RETRY_BASE_SECONDS", DEFAULT_RETRY_BASE_SECONDS)
 
@@ -490,6 +504,15 @@ def apply_update(job_id: str, **fields: Any) -> Dict[str, Any]:
             if row is None:
                 # ``created_at`` is passed explicitly to avoid passing it twice.
                 created_at = db_fields.pop("created_at", None)
+                if status_value == JobStatus.RUNNING.value:
+                    # Bootstrap of a directly-started run (legacy/scheduler):
+                    # stamp an owner + lease so the API persistent queue does
+                    # not treat this live job as an orphan and reclaim it.
+                    db_fields.setdefault("lease_owner", process_owner())
+                    db_fields.setdefault(
+                        "lease_expires_at",
+                        now + timedelta(seconds=scheduler_lease_seconds()),
+                    )
                 row = repo.create_job_row(
                     db,
                     job_id=job_id,
@@ -552,13 +575,14 @@ def apply_update(job_id: str, **fields: Any) -> Dict[str, Any]:
     return view or {}
 
 
-def claim_job(job_id: str, *, owner: Optional[str] = None) -> bool:
+def claim_job(job_id: str, *, owner: Optional[str] = None, lease_ttl: Optional[int] = None) -> bool:
     """Atomically claim a pending job for execution.
 
     Returns False when the job is already running, is owned by another worker,
-    or has a future retry time.  When the job has no persisted row (legacy
-    store-only flow) execution is allowed so behaviour is unchanged if the
-    database is unavailable.
+    or has a future retry time.  ``lease_ttl`` overrides the default lease for
+    processes that do not heartbeat (e.g. the scheduler).  When the job has no
+    persisted row (legacy store-only flow) execution is allowed so behaviour is
+    unchanged if the database is unavailable.
     """
     owner = owner or process_owner()
     now = _now()
@@ -581,7 +605,7 @@ def claim_job(job_id: str, *, owner: Optional[str] = None) -> bool:
                 JobStatus.RUNNING.value,
                 {
                     "lease_owner": owner,
-                    "lease_expires_at": now + timedelta(seconds=lease_seconds()),
+                    "lease_expires_at": now + timedelta(seconds=lease_ttl if lease_ttl else lease_seconds()),
                     "phase": "initializing",
                 },
                 now=now,

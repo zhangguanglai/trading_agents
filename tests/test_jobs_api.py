@@ -121,8 +121,10 @@ def test_retry_endpoint_dispatches_on_a_real_event_loop(client_and_user, monkeyp
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "running"
         deadline = time.time() + 10
-        while not calls and time.time() < deadline:
+        while not any(call[0] == job_id for call in calls) and time.time() < deadline:
             time.sleep(0.02)
 
-    assert calls == [(job_id, "600519.SH")]
+    # Only assert the target job: the shared test DB may contain pending rows
+    # from earlier tests which the lifespan queue can also dispatch.
+    assert [call for call in calls if call[0] == job_id] == [(job_id, "600519.SH")]
     assert task_service.load_job(job_id)["status"] == "completed"
