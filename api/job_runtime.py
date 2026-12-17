@@ -18,6 +18,7 @@ from fastapi import HTTPException
 
 from api.database import UserDB
 from api.job_queue import PersistentJobQueue
+from api.job_state import JobErrorCode
 from api.job_store import get_job_store as _new_job_store
 from api.schemas import AnalyzeRequest
 from api import task_service
@@ -54,6 +55,25 @@ def _register_job_task(job_id: str, task: asyncio.Task) -> None:
     task.add_done_callback(_cleanup)
 
 
+def _schedule_coro(job_id: str, coro, *, label: Optional[str] = None) -> bool:
+    """Schedule a runner coroutine on the current event loop.
+
+    Returns False (instead of raising) when no loop is running, so callers can
+    release the job's claim and avoid leaving a phantom ``running`` row.
+    """
+    try:
+        task = _create_tracked_task(coro, label=label or f"Job {job_id}")
+    except RuntimeError:
+        logger.error("No running event loop available to dispatch job %s", job_id)
+        try:
+            coro.close()
+        except Exception:  # pragma: no cover - already closed
+            pass
+        return False
+    _register_job_task(job_id, task)
+    return True
+
+
 def enqueue_job(job_id: str, coro) -> bool:
     """Claim a persisted job and schedule its runner coroutine.
 
@@ -65,12 +85,14 @@ def enqueue_job(job_id: str, coro) -> bool:
         claimed = task_service.claim_job(job_id)
     except Exception:  # pragma: no cover - degraded mode without DB
         logger.warning("Could not claim job %s before dispatch", job_id, exc_info=True)
-        claimed = True
+        claimed = False
     if not claimed:
         coro.close()
         return False
-    task = _create_tracked_task(coro, label=f"Job {job_id}")
-    _register_job_task(job_id, task)
+    if not _schedule_coro(job_id, coro):
+        # Dispatch failed after the claim: put the row back for the queue.
+        task_service.release_claim(job_id)
+        return False
     return True
 
 
@@ -83,38 +105,50 @@ def cancel_job_task(job_id: str) -> bool:
     return True
 
 
-def _dispatch_persisted_job(job_id: str) -> bool:
-    """Rebuild a job's request from its parameter snapshot and start it."""
+def _build_job_coro(job_id: str, job: Dict[str, Any]):
+    """Rebuild the runner coroutine for a job from its parameter snapshot."""
     import api.main as _main
 
-    job = task_service.load_job(job_id)
-    if not job:
-        return False
     params = job.get("params") or {}
     kind = params.get("kind") if isinstance(params, dict) else None
     if kind == "scheduled":
         task_snapshot = params.get("task") or {}
         requested_date = params.get("requested_trade_date") or job.get("trade_date") or ""
-        coro = _main._run_manual_trigger(task_snapshot, requested_date, job_id)
-    else:
-        request_payload = params.get("request") if isinstance(params, dict) else None
-        if not isinstance(request_payload, dict):
-            return False
-        try:
-            request = AnalyzeRequest(**request_payload)
-        except Exception:
-            logger.warning("Invalid parameter snapshot for job %s", job_id, exc_info=True)
-            return False
-        coro = _main._run_job(
+        return _main._run_manual_trigger(task_snapshot, requested_date, job_id)
+    request_payload = params.get("request") if isinstance(params, dict) else None
+    if not isinstance(request_payload, dict):
+        return None
+    try:
+        request = AnalyzeRequest(**request_payload)
+    except Exception:
+        logger.warning("Invalid parameter snapshot for job %s", job_id, exc_info=True)
+        return None
+    return _main._run_job(
+        job_id,
+        request,
+        True,
+        True,
+        job.get("user_id"),
+        job.get("request_source") or "api",
+    )
+
+
+def _dispatch_persisted_job(job_id: str) -> bool:
+    """Start an already-claimed job from its snapshot (queue path)."""
+    job = task_service.load_job(job_id)
+    if not job:
+        return False
+    coro = _build_job_coro(job_id, job)
+    if coro is None:
+        task_service.fail_job(
             job_id,
-            request,
-            True,
-            True,
-            job.get("user_id"),
-            job.get("request_source") or "api",
+            error_code=JobErrorCode.MISSING_SNAPSHOT.value,
+            error_message="任务缺少可用的参数快照，无法重新分派，请重新提交分析。",
         )
-    task = _create_tracked_task(coro, label=f"Job {job_id}")
-    _register_job_task(job_id, task)
+        return False
+    if not _schedule_coro(job_id, coro):
+        task_service.release_claim(job_id)
+        return False
     return True
 
 
@@ -128,6 +162,7 @@ def dispatch_job(job_id: str) -> bool:
             return False
     except Exception:  # pragma: no cover - degraded mode without DB
         logger.warning("Could not claim job %s before retry", job_id, exc_info=True)
+        return False
     return _dispatch_persisted_job(job_id)
 
 
@@ -646,6 +681,22 @@ def _sse_pack(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _is_terminal_stream_event(job_id: str, event_name: str, data: Dict[str, Any]) -> bool:
+    """Only completed/cancelled or non-retryable failures end an SSE stream.
+
+    A retryable failure keeps the connection open: the queue will retry and the
+    client should receive the following ``job.retry``/``job.running`` events.
+    """
+    if event_name in ("job.completed", "job.cancelled"):
+        return True
+    if event_name != "job.failed":
+        return False
+    retryable = data.get("retryable")
+    if retryable is None:
+        retryable = (_get_job(job_id) or {}).get("retryable")
+    return not bool(retryable)
+
+
 async def _stream_job_events(job_id: str):
     import asyncio
 
@@ -657,7 +708,7 @@ async def _stream_job_events(job_id: str):
         async for event in store.subscribe(job_id):
             evt_name = event["event"]
             yield _sse_pack(evt_name, event["data"])
-            if evt_name in ("job.completed", "job.failed"):
+            if _is_terminal_stream_event(job_id, evt_name, event["data"] or {}):
                 yield "event: done\ndata: [DONE]\n\n"
                 return
     except asyncio.CancelledError:

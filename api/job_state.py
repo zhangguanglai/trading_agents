@@ -156,7 +156,7 @@ _ERROR_CODE_PATTERNS: List[Tuple[str, JobErrorCode]] = [
     (r"DataInspectionFailed|sensitive words detect|data_inspection", JobErrorCode.CONTENT_FILTERED),
     (r"Error code: 429|too.?many.?requests|throttling|rate.?limit", JobErrorCode.RATE_LIMITED),
     (
-        r"Error code: 401|Error code: 403|Authorization Failed|invalid.*api.?key|authentication",
+        r"Error code: 401|Error code: 403|Authorization Failed|invalid.*api.?key|authentication|Missing credentials",
         JobErrorCode.AUTH_INVALID,
     ),
     (

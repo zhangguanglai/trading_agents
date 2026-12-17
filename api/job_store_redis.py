@@ -17,12 +17,12 @@ from typing import Any, AsyncIterator, Dict
 
 import redis
 
+from api.job_store import _is_terminal_job_event, _is_terminal_job_state
+
 logger = logging.getLogger(__name__)
 
 # TTL for job state hashes (seconds). Configurable via env var.
 _JOB_STATE_TTL: int = int(os.environ.get("JOB_STATE_TTL", "86400"))
-
-_TERMINAL_EVENTS = frozenset({"job.completed", "job.failed"})
 
 
 def _utcnow_iso() -> str:
@@ -157,11 +157,11 @@ class RedisJobStore:
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=poll_interval)
                     yield event
-                    if event["event"] in _TERMINAL_EVENTS:
+                    if _is_terminal_job_event(event["event"], event.get("data") or {}):
                         break
                 except asyncio.TimeoutError:
-                    status = self.get_job(job_id).get("status")
-                    if status in ("completed", "failed"):
+                    job = self.get_job(job_id)
+                    if _is_terminal_job_state(job):
                         break
                     yield {
                         "event": "ping",

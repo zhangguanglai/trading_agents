@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     Float,
     JSON,
+    Index,
     UniqueConstraint,
     event,
     text,
@@ -508,7 +509,8 @@ class JobDB(Base):
 
     __tablename__ = "jobs"
 
-    id = Column(String(36), primary_key=True, index=True)
+    # ``id`` is the primary key; no redundant single-column index is needed.
+    id = Column(String(36), primary_key=True)
     user_id = Column(String(64), index=True, nullable=True)
     status = Column(String(20), nullable=False, default="pending", server_default="pending", index=True)
     phase = Column(String(32), nullable=True)
@@ -532,6 +534,9 @@ class JobDB(Base):
     updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
+
+    # The queue scans ``status = pending AND next_retry_at <= now`` every tick.
+    __table_args__ = (Index("ix_jobs_status_next_retry_at", "status", "next_retry_at"),)
 
 
 class JobEventDB(Base):

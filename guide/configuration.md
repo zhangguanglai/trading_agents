@@ -52,6 +52,18 @@
 | `INMEMORY_JOB_TTL` | `600` | 内存 job store 中已完成任务的保留时间（秒） |
 | `JOB_EVENT_QUEUE_MAXSIZE` | `2000` | SSE 事件队列上限 |
 
+## 任务持久化与重试（Issue #32）
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `TA_JOB_MAX_RETRIES` | `2` | 自动重试上限。仅 `NETWORK_ERROR` / `RATE_LIMITED` / `PROVIDER_OVERLOADED` 会重试，`0` 关闭自动重试 |
+| `TA_JOB_RETRY_BASE_SECONDS` | `30` | 指数退避基数（秒）：第 n 次重试等待 `base * 2^(n-1)` |
+| `TA_JOB_RETRY_MAX_SECONDS` | `300` | 单次重试等待上限（秒） |
+| `TA_JOB_LEASE_SECONDS` | `120` | 进程租约时长（秒）。进程崩溃后，租约过期的 `running` 任务会被持久队列回收重跑 |
+| `TA_JOB_QUEUE_POLL_SECONDS` | `5` | 持久队列轮询间隔（秒） |
+| `TA_JOB_QUEUE_BATCH_SIZE` | `20` | 持久队列单轮最多领取的任务数 |
+| `TA_JOB_OWNER` | 进程自动生成 | 覆盖写入 `jobs.lease_owner` 的进程标识，仅用于调试多进程租约 |
+
 ## 调度器
 
 | 变量 | 默认值 | 说明 |

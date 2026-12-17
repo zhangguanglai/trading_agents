@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
-from api import job_runtime, task_service
+from api import analysis_runner, job_repository, job_runtime, task_service
 from api.database import Base, JobDB
 from api.job_queue import PersistentJobQueue
 from api.job_state import (
@@ -22,6 +23,7 @@ from api.job_state import (
     MissingJobSnapshotError,
 )
 from api.job_store import InMemoryJobStore
+from api.services import report_service
 
 PARAMS = {"kind": "analyze", "request": {"symbol": "600519.SH", "trade_date": "2026-01-05", "dry_run": False}}
 
@@ -50,7 +52,7 @@ def env(tmp_path, monkeypatch):
     store = InMemoryJobStore()
     monkeypatch.setattr(task_service, "_resolve_db_ctx", lambda: _ctx)
     monkeypatch.setattr(job_runtime, "_job_store_instance", store)
-    return SimpleNamespace(session=session_factory, ctx=_ctx, store=store)
+    return SimpleNamespace(session=session_factory, ctx=_ctx, store=store, engine=engine)
 
 
 def _create(env, job_id: str = "job-persist-1", **kwargs: Any) -> Dict[str, Any]:
@@ -343,3 +345,238 @@ def test_report_write_is_idempotent_across_retries(env):
 
 def test_status_values_are_stable_for_frontend_contract():
     assert {status.value for status in JobStatus} == {"pending", "running", "completed", "failed", "cancelled"}
+
+
+# ── B2: deterministic CAS / no double-run ───────────────────────────────────
+
+
+def test_cas_transition_reports_single_winner(env):
+    _create(env, "job-cas")
+    with env.ctx() as db_a, env.ctx() as db_b:
+        row_a = job_repository.get_job(db_a, "job-cas")
+        row_b = job_repository.get_job(db_b, "job-cas")
+        assert row_a is not None and row_b is not None
+
+        _view_a, won_a = task_service._apply_transition(
+            db_a, row_a, "running", {"lease_owner": "worker-a"}, now=_utcnow()
+        )
+        _view_b, won_b = task_service._apply_transition(
+            db_b, row_b, "running", {"lease_owner": "worker-b"}, now=_utcnow()
+        )
+
+    assert won_a is True
+    assert won_b is False  # stale version: 0 rows updated, no second event
+    assert _row(env, "job-cas").lease_owner == "worker-a"
+    assert [e["event"] for e in task_service.list_job_events("job-cas")].count("job.running") == 1
+
+
+def test_claim_job_is_exclusive_per_pending_row(env):
+    _create(env, "job-claim-once")
+    assert task_service.claim_job("job-claim-once") is True
+    assert task_service.claim_job("job-claim-once") is False
+    assert _row(env, "job-claim-once").status == "running"
+
+
+# ── B1: dispatch rollback / no phantom running ──────────────────────────────
+
+
+def test_release_claim_returns_job_to_pending(env):
+    _create(env, "job-release")
+    assert task_service.claim_job("job-release") is True
+    assert task_service.release_claim("job-release") is True
+    row = _row(env, "job-release")
+    assert row.status == "pending"
+    assert row.lease_owner is None
+    assert task_service.claim_job("job-release") is True
+
+
+def test_dispatch_without_event_loop_rolls_back_claim(env):
+    """Reproduces QA B1: scheduling on a thread without a loop must not leave running."""
+    _create(env, "job-noloop")
+    task_service.claim_job("job-noloop")
+    task_service.apply_update("job-noloop", status="failed", error="Error code: 429 rate limit")
+    task_service.request_retry("job-noloop")
+    assert _row(env, "job-noloop").status == "pending"
+
+    # Sync test context => no running event loop => asyncio.create_task raises.
+    assert job_runtime.dispatch_job("job-noloop") is False
+
+    row = _row(env, "job-noloop")
+    assert row.status == "pending"  # rolled back, not a phantom `running`
+    assert row.lease_owner is None
+
+
+def test_dispatch_failure_marks_job_failed_without_snapshot(env):
+    _create(env, "job-b633")
+    task_service.claim_job("job-b633")
+    with env.ctx() as db:
+        db.query(JobDB).filter(JobDB.id == "job-b633").update({"params": None}, synchronize_session=False)
+        db.commit()
+
+    assert job_runtime._dispatch_persisted_job("job-b633") is False
+    row = _row(env, "job-b633")
+    assert row.status == "failed"
+    assert row.error_code == JobErrorCode.MISSING_SNAPSHOT.value
+
+
+# ── Minor fixes ─────────────────────────────────────────────────────────────
+
+
+def test_running_without_lease_is_recoverable(env):
+    task_service.apply_update("job-null-lease", status="running", symbol="600519.SH")
+    row = _row(env, "job-null-lease")
+    assert row.lease_expires_at is None
+    assert task_service.requeue_stale_running(owner="worker-x") == ["job-null-lease"]
+    assert _row(env, "job-null-lease").status == "pending"
+
+
+def test_apply_update_bootstrap_accepts_created_at(env):
+    view = task_service.apply_update(
+        "job-boot",
+        status="pending",
+        created_at="2026-01-01T00:00:00+00:00",
+        symbol="600519.SH",
+    )
+    assert view["created_at"].startswith("2026-01-01")
+
+
+def test_repeated_cancel_writes_one_event(env):
+    _create(env, "job-cancel-twice")
+    task_service.claim_job("job-cancel-twice")
+    task_service.cancel_job("job-cancel-twice")
+    task_service.cancel_job("job-cancel-twice")
+    events = [e["event"] for e in task_service.list_job_events("job-cancel-twice")]
+    assert events.count("job.cancelled") == 1
+
+
+def test_retry_resets_phase_and_progress(env):
+    _create(env, "job-reset")
+    task_service.claim_job("job-reset")
+    task_service.apply_update("job-reset", status="running", phase="market_analysis", progress=20)
+    task_service.apply_update("job-reset", status="failed", error="Connection error: reset")
+    view = task_service.begin_retry("job-reset")
+    assert view["status"] == "pending"
+    assert view["phase"] == "queued"
+    assert view["progress"] == 0
+
+
+def test_can_retry_requires_parameter_snapshot(env):
+    _create(env, "job-nosnap-can-retry", params=None)
+    task_service.claim_job("job-nosnap-can-retry")
+    task_service.apply_update("job-nosnap-can-retry", status="failed", error="boom")
+    assert task_service.load_job("job-nosnap-can-retry")["can_retry"] is False
+
+
+def test_parameter_snapshot_is_allowlisted_and_scrubbed(env):
+    _create(
+        env,
+        "job-sanitize",
+        params={
+            "kind": "analyze",
+            "request": {
+                "symbol": "600519.SH",
+                "trade_date": "2026-01-05",
+                "dry_run": False,
+                "unknown_field": "drop-me",
+                "config_overrides": {
+                    "llm_provider": "openai",
+                    "backend_url": "http://x",
+                    "api_key": "sk-secret",
+                },
+            },
+            "api_key": "sk-top-level",
+        },
+    )
+    stored = _row(env, "job-sanitize").params
+    assert stored["request"]["symbol"] == "600519.SH"
+    assert "unknown_field" not in stored["request"]
+    assert stored["request"]["config_overrides"] == {"llm_provider": "openai", "backend_url": "http://x"}
+    assert "api_key" not in stored
+    assert "sk-secret" not in json.dumps(stored, ensure_ascii=False)
+
+
+def test_jobs_table_indexes(env):
+    names = {index["name"] for index in inspect(env.engine).get_indexes("jobs")}
+    assert "ix_jobs_status_next_retry_at" in names
+    assert "ix_jobs_id" not in names
+
+
+# ── M1: cancelled jobs cannot be overwritten by late completion ─────────────
+
+
+def test_cancel_blocks_late_report_write(env):
+    _create(env, "job-late")
+    task_service.claim_job("job-late")
+    with env.ctx() as db:
+        report_service.init_report(db, report_id="job-late", symbol="600519.SH", trade_date="2026-01-05")
+    task_service.cancel_job("job-late")
+
+    with env.ctx() as db:
+        with pytest.raises(analysis_runner._JobNoLongerRunning):
+            analysis_runner._assert_job_running_sync(db, "job-late")
+        report = report_service.get_report(db, "job-late")
+        assert report is not None and report.status == "failed"
+
+    with pytest.raises(InvalidJobTransition):
+        task_service.apply_update("job-late", status="completed")
+
+
+def test_save_report_guard_propagates_aborted_write():
+    async def scenario():
+        def _save() -> None:
+            raise analysis_runner._JobNoLongerRunning("cancelled")
+
+        with pytest.raises(analysis_runner._JobNoLongerRunning):
+            await analysis_runner._save_report_or_raise("job-aborted", _save, stage="save")
+
+    asyncio.run(scenario())
+
+
+# ── M2: SSE stream stays open for retryable failures ────────────────────────
+
+
+def test_terminal_stream_event_predicate():
+    assert job_runtime._is_terminal_stream_event("j", "job.completed", {}) is True
+    assert job_runtime._is_terminal_stream_event("j", "job.cancelled", {}) is True
+    assert job_runtime._is_terminal_stream_event("j", "job.failed", {"retryable": False}) is True
+    assert job_runtime._is_terminal_stream_event("j", "job.failed", {"retryable": True}) is False
+    assert job_runtime._is_terminal_stream_event("j", "agent.status", {}) is False
+
+
+def test_store_stream_survives_retryable_failure_then_closes_on_cancel():
+    async def scenario():
+        store = InMemoryJobStore()
+        store.set_job("job-stream", status="running")
+        store.emit_event("job-stream", "job.failed", {"retryable": True})
+        generator = store.subscribe("job-stream", poll_interval=0.01)
+        first = await asyncio.wait_for(anext(generator), 1)
+        assert first["event"] == "job.failed"
+
+        store.set_job("job-stream", status="failed", retryable=True)
+        second = await asyncio.wait_for(anext(generator), 1)
+        assert second["event"] == "ping"  # kept open for the retry
+
+        store.set_job("job-stream", status="cancelled")
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(generator), 1)
+        await generator.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_schema_literals_accept_cancelled():
+    from api.schemas import AnalyzeResponse, BatchScheduledTriggerJob, JobStatusResponse
+
+    assert AnalyzeResponse(job_id="j", status="cancelled", created_at="t").status == "cancelled"
+    assert (
+        BatchScheduledTriggerJob(
+            item_id="i", job_id="j", symbol="600519.SH", name="贵州茅台", status="cancelled", created_at="t"
+        ).status
+        == "cancelled"
+    )
+    assert (
+        JobStatusResponse(
+            job_id="j", status="cancelled", created_at="t", symbol="600519.SH", trade_date="2026-01-05"
+        ).status
+        == "cancelled"
+    )

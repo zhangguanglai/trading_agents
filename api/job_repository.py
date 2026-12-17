@@ -100,7 +100,8 @@ def serialize_job(row: JobDB) -> Dict[str, Any]:
         "updated_at": to_iso(row.updated_at),
         "started_at": to_iso(row.started_at),
         "finished_at": to_iso(row.finished_at),
-        "can_retry": row.status in (JobStatus.FAILED.value, JobStatus.CANCELLED.value),
+        # A retry re-runs from the stored snapshot, so no snapshot => no retry.
+        "can_retry": row.status in (JobStatus.FAILED.value, JobStatus.CANCELLED.value) and bool(row.params),
     }
     return view
 

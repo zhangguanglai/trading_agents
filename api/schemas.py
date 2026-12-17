@@ -58,7 +58,7 @@ class AnalyzeRequest(UserContextInput):
 
 class AnalyzeResponse(BaseModel):
     job_id: str
-    status: Literal["pending", "running", "completed", "failed"]
+    status: Literal["pending", "running", "completed", "failed", "cancelled"]
     created_at: str
 
 
@@ -67,7 +67,7 @@ class BatchScheduledTriggerJob(BaseModel):
     job_id: str
     symbol: str
     name: str
-    status: Literal["pending", "running", "completed", "failed"]
+    status: Literal["pending", "running", "completed", "failed", "cancelled"]
     created_at: str
     current_position: Optional[float] = None
     average_cost: Optional[float] = None

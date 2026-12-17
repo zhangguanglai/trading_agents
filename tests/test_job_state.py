@@ -78,6 +78,7 @@ def test_unknown_status_is_rejected():
         ("Error code: 503 overloaded", JobErrorCode.PROVIDER_OVERLOADED, True),
         ("Error code: 402 Insufficient Balance", JobErrorCode.BUDGET_EXHAUSTED, False),
         ("Error code: 401 Authorization Failed", JobErrorCode.AUTH_INVALID, False),
+        ("Missing credentials. Please pass an `api_key`", JobErrorCode.AUTH_INVALID, False),
         ("Unsupported model gpt-x", JobErrorCode.MODEL_UNSUPPORTED, False),
         ("DataInspectionFailed: sensitive words detect", JobErrorCode.CONTENT_FILTERED, False),
         ("任务达到硬性运行上限（7200 秒），已终止。", JobErrorCode.TIMEOUT, False),
