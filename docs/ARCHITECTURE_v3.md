@@ -274,7 +274,7 @@ START ─┬─ Market Analyst ── ToolNode ⇄ Analyst ── Done ─┐
 
 **运行时注入**：`current_tracker_var`（ContextVar）把 `AgentProgressTracker` 注入节点，节点内即可推送进度事件，不需要逐层传参。
 
-**持久化**：`MemorySaver` 作为类级共享 checkpointer，`thread_id = job_id`。因此进程重启后无法续跑，仅支持单进程内的断点恢复。
+**持久化**：checkpointer 由 `tradingagents/graph/checkpointing.py` 解析，优先 `PostgresSaver`，本期默认 `AsyncSqliteSaver` + WAL 过渡；`thread_id = job_id`。进程重启后可按 `job_id` 列出 checkpoint 并从最后完成的节点续跑，详见 `docs/CHECKPOINT_PERSISTENCE.md`。
 
 ### 3.4 数据源抽象
 
@@ -336,7 +336,7 @@ Docker 两阶段：
 | 任务执行 | 进程内 asyncio.Task | 进程崩溃任务丢失 | 单实例部署 |
 | 状态存储 | 内存 / Redis 可切换 | 两套实现需同步维护 | 小规模无需外部依赖 |
 | 数据库 | 默认 SQLite | 写并发受限 | 单机 / 低并发 |
-| 图持久化 | MemorySaver | 不能跨进程续跑 | 任务短、可重跑 |
+| 图持久化 | Postgres / SQLite+WAL（`TA_CHECKPOINT_BACKEND`） | SQLite 仅限单机共享卷 | 需要断点续跑 |
 | 路由拆分 | 按资源分包 | 跨资源聚合查询需跨 Service | 模块边界清晰 |
 
 ---
@@ -352,7 +352,7 @@ Docker 两阶段：
 | 凭证与配置 | `user_llm_configs` `user_tokens` `email_verification_codes` | 中期 | 是 |
 | 运营数据 | `feedbacks` `sponsors` `version_stats` | 长期 | 是 |
 | 任务运行态 | JobStore（状态机 + 事件队列） | 任务周期 | 否（内存/Redis TTL） |
-| 图运行态 | `AgentState` + checkpointer | 单次执行 | 否 |
+| 图运行态 | `AgentState` + 持久化 checkpointer | 跨重启保留，按 `job_id` 续跑 | 是 |
 | 分析缓存 | `DataCollector` / `chip_deep.cache` | 单任务 / TTL | 否 |
 | 文件 | `data/*.db`、`logs/` | 长期 | 是 |
 
@@ -437,7 +437,7 @@ ScheduledAnalysis
 | 约束 | 影响 | 触发条件 |
 |---|---|---|
 | Job 状态在进程内 | 多实例部署时 SSE 与状态查询会串错实例 | 需要水平扩容时 |
-| checkpointer 为 MemorySaver | 进程重启无法续跑 | 需要长任务恢复时 |
+| checkpointer 默认 SQLite+WAL | 跨主机不可共享 checkpoint | 需要水平扩容到多主机时 |
 | 图强制单周期 | 多 horizon 只取第一个 | 需要真正的双周期时 |
 | SQLite 单写 | 高并发写会锁等待 | 日活任务 > 数百 |
 | 无数据库外键 | 删除用户需应用层级联清理 | 引入用户注销功能时 |
@@ -455,7 +455,7 @@ ScheduledAnalysis
 ### 5.3 建议演进顺序
 
 1. **Job 状态外置**：Redis 已具备实现，只需在部署上强制开启，解决多实例。
-2. **checkpointer 持久化**：`langgraph-checkpoint-sqlite` 已在依赖中，可替换 MemorySaver。
+2. **checkpointer 持久化**：已落地（见 `docs/CHECKPOINT_PERSISTENCE.md`）；补齐 `langgraph-checkpoint-postgres` 依赖后切 Postgres 即可跨主机共享。
 3. **报告归档**：按 `created_at` 分区或冷热分离，控制主表体积。
 4. **配置校验前置**：把模型连通性探测从「运行时」前移到「保存时」，减少首跑失败。
 

@@ -30,6 +30,7 @@ from api.job_runtime import (
     _utcnow_iso,
 )
 from tradingagents.agents.utils.agent_states import current_tracker_var
+from tradingagents.graph.checkpointing import adiscard_thread
 from tradingagents.graph.intent_parser import parse_intent as _parse_intent
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 
@@ -613,10 +614,13 @@ async def _run_job_inner(
 
                 h_args = horizon_graph.propagator.get_graph_args()
 
-                # Use thread_id for LangGraph checkpointer persistence
+                # Use thread_id for LangGraph checkpointer persistence.  The
+                # primary key is job_id (issue #33); a horizon suffix is only
+                # needed when one job really runs several horizons at once.
                 if "config" not in h_args:
                     h_args["config"] = {}
-                h_args["config"]["configurable"] = {"thread_id": f"{job_id}_{horizon}"}
+                horizon_thread_id = job_id if len(request.horizons) == 1 else f"{job_id}_{horizon}"
+                h_args["config"]["configurable"] = {"thread_id": horizon_thread_id}
 
                 init_state = horizon_graph.propagator.create_initial_state(
                     ticker,
@@ -627,6 +631,23 @@ async def _run_job_inner(
                     user_intent=user_intent,
                     horizon=horizon,
                 )
+                # Resume from the persisted checkpoint when a previous attempt was
+                # interrupted: ``None`` input continues from the last node instead
+                # of re-running the agents that already finished.
+                stream_input: Optional[Dict[str, Any]] = init_state
+                if await horizon_graph.ahas_pending_checkpoint(horizon_thread_id):
+                    _log(
+                        f"[Checkpoint] Job {job_id}: resuming horizon '{horizon}' from checkpoint "
+                        f"(thread_id={horizon_thread_id})"
+                    )
+                    _emit_job_event(
+                        job_id,
+                        "job.resumed",
+                        {"job_id": job_id, "thread_id": horizon_thread_id, "horizon": horizon},
+                    )
+                    stream_input = None
+                elif await adiscard_thread(horizon_graph.checkpointer, horizon_thread_id):
+                    _log(f"[Checkpoint] Job {job_id}: cleared checkpoint of the previous attempt")
                 last_report: Dict[str, str] = {}
                 seen: Dict[str, bool] = {}  # 追踪哪些字段已出现过，避免重复事件
                 horizon_final = None
@@ -656,7 +677,7 @@ async def _run_job_inner(
                 _tracker_token = current_tracker_var.set(h_tracker)
                 _log(f"[Checkpoint] Job {job_id}: horizon '{horizon}' entering astream loop")
                 try:
-                    async for chunk in horizon_graph.graph.astream(init_state, **h_args):
+                    async for chunk in horizon_graph.graph.astream(stream_input, **h_args):
                         chunk_count += 1
                         if chunk_count == 1:
                             _log(
@@ -903,6 +924,23 @@ async def _run_job_inner(
                 args["config"] = {}
             args["config"]["configurable"] = {"thread_id": job_id}
 
+            # Resume from the persisted checkpoint when a previous attempt was
+            # interrupted: ``None`` input continues from the last completed node,
+            # so finished agents are not executed (and billed) again.
+            stream_input: Optional[Dict[str, Any]] = init_state
+            if await graph.ahas_pending_checkpoint(job_id):
+                _log(f"[Checkpoint] Job {job_id}: resuming from persisted checkpoint (thread_id={job_id})")
+                _emit_job_event(
+                    job_id,
+                    "job.resumed",
+                    {"job_id": job_id, "thread_id": job_id, "phase": "analysis"},
+                )
+                stream_input = None
+            elif await adiscard_thread(graph.checkpointer, job_id):
+                # Retry of a finished attempt: start from a clean thread, otherwise
+                # reducer channels would append the previous attempt's values again.
+                _log(f"[Checkpoint] Job {job_id}: cleared checkpoint of the previous attempt")
+
             report_keys = (
                 "market_report",
                 "sentiment_report",
@@ -938,7 +976,7 @@ async def _run_job_inner(
             _log(f"[Checkpoint] Job {job_id}: entering single-horizon astream loop (stream_events=True)")
             _stream_chunk_count = 0
             try:
-                async for chunk in graph.graph.astream(init_state, **args):
+                async for chunk in graph.graph.astream(stream_input, **args):
                     _stream_chunk_count += 1
                     if _stream_chunk_count == 1:
                         _log(f"[Checkpoint] Job {job_id}: received first astream chunk")

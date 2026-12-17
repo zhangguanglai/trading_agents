@@ -8,7 +8,6 @@ from typing import Dict, Any, List, Optional
 import logging
 
 from langgraph.prebuilt import ToolNode
-from langgraph.checkpoint.memory import MemorySaver
 
 from tradingagents.llm_clients import create_llm_client
 
@@ -33,6 +32,12 @@ from tradingagents.agents.utils.agent_utils import (
 )
 
 from .conditional_logic import ConditionalLogic
+from .checkpointing import (
+    aget_checkpoint_snapshot,
+    describe_checkpointer,
+    get_checkpointer,
+    get_checkpoint_snapshot,
+)
 from .data_collector import DataCollector
 from .intent_parser import parse_intent
 from .setup import GraphSetup
@@ -46,9 +51,6 @@ logger = logging.getLogger(__name__)
 
 class TradingAgentsGraph:
     """Main class that orchestrates the trading agents framework."""
-
-    # Class-level cache for persistence to handle concurrency
-    _shared_checkpointer = None
 
     def __init__(
         self,
@@ -66,11 +68,13 @@ class TradingAgentsGraph:
         # Update the interface's config
         set_config(self.config)
 
-        # Initialize persistence (Singleton Pattern for concurrency)
-        if TradingAgentsGraph._shared_checkpointer is None:
-            TradingAgentsGraph._shared_checkpointer = MemorySaver()
-
-        self.checkpointer = TradingAgentsGraph._shared_checkpointer
+        # Persistence: storage-backed saver resolved from TA_CHECKPOINT_* (issue
+        # #33).  The registry returns one saver per storage target per process,
+        # so concurrent graphs keep sharing a single connection; unlike the old
+        # MemorySaver singleton the state itself lives in the database and is
+        # visible to other processes/restarts.
+        self.checkpointer = get_checkpointer(self.config)
+        logger.info("[Checkpoint] %s", describe_checkpointer(self.checkpointer))
 
         # Create necessary directories
         os.makedirs(
@@ -147,8 +151,20 @@ class TradingAgentsGraph:
 
     def get_state(self, thread_id: str):
         """Retrieve the current state for a given thread_id."""
-        config = {"configurable": {"thread_id": thread_id}}
-        return self.graph.get_state(config)
+        return get_checkpoint_snapshot(self.graph, thread_id)
+
+    async def aget_state(self, thread_id: str):
+        """Async variant of :meth:`get_state` (API runner uses ``astream``)."""
+        return await aget_checkpoint_snapshot(self.graph, thread_id)
+
+    def has_pending_checkpoint(self, thread_id: str) -> bool:
+        """True when ``thread_id`` has stored work left to resume."""
+        snapshot = get_checkpoint_snapshot(self.graph, thread_id)
+        return snapshot is not None and bool(getattr(snapshot, "next", ()))
+
+    async def ahas_pending_checkpoint(self, thread_id: str) -> bool:
+        snapshot = await aget_checkpoint_snapshot(self.graph, thread_id)
+        return snapshot is not None and bool(getattr(snapshot, "next", ()))
 
     def _get_provider_kwargs(self) -> Dict[str, Any]:
         """Get provider-specific kwargs for LLM client creation."""
