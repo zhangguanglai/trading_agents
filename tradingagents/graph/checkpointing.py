@@ -112,6 +112,11 @@ class CheckpointSettings:
     postgres_url: str = ""
     wal_enabled: bool = True
     schema_version: str = CHECKPOINT_SCHEMA_VERSION
+    #: Set when the resolved backend had to deviate from the configured one
+    #: (currently: Postgres URL configured but the optional saver is missing).
+    #: Consumers fail loudly instead of running on a backend the operator did
+    #: not ask for, which would silently break cross-host resume.
+    degraded_reason: str = ""
 
     @property
     def cache_key(self) -> str:
@@ -147,14 +152,19 @@ def resolve_settings(config: Optional[Mapping[str, Any]] = None) -> CheckpointSe
     wal_raw = _env(WAL_ENV)
     wal_enabled = True if not wal_raw else wal_raw.lower() not in {"0", "false", "no", "off"}
 
+    degraded_reason = ""
     if requested == "auto":
-        backend = "postgres" if postgres_url and postgres_saver_available() else "sqlite"
-        if postgres_url and backend == "sqlite":
-            logger.warning(
-                "[Checkpoint] %s is configured but langgraph-checkpoint-postgres/psycopg "
-                "is not installed; falling back to SQLite",
-                POSTGRES_URL_ENV,
+        if postgres_url and not postgres_saver_available():
+            # Never silently fall back: on a multi-host deployment SQLite would
+            # look healthy while "shared checkpoints" no longer hold.
+            backend = "sqlite"
+            degraded_reason = (
+                f"{POSTGRES_URL_ENV}/DATABASE_URL points to Postgres but "
+                "'langgraph-checkpoint-postgres' (and psycopg) is not installed; "
+                "install it, or set TA_CHECKPOINT_BACKEND=sqlite to opt into single-host storage"
             )
+        else:
+            backend = "postgres" if postgres_url else "sqlite"
     else:
         backend = requested
 
@@ -164,6 +174,7 @@ def resolve_settings(config: Optional[Mapping[str, Any]] = None) -> CheckpointSe
         sqlite_path=sqlite_path,
         postgres_url=postgres_url,
         wal_enabled=wal_enabled,
+        degraded_reason=degraded_reason,
     )
 
 
@@ -283,7 +294,15 @@ class PersistentCheckpointer(BaseCheckpointSaver[str]):
         conn.commit()
 
     def close(self) -> None:
-        """Release the sync connection (async resources are closed by the loop)."""
+        """Release the savers without awaiting (sync callers, process exit).
+
+        The aiosqlite connection owns a non-daemon thread; leaving it open makes
+        interpreter shutdown hang forever after a job used ``astream``.  Its
+        ``stop()`` is synchronous (it queues a close command), so it can be
+        released here.  Postgres async connections are closed by :meth:`aclose`
+        from the API shutdown hook.
+        """
+        self._stop_async_sqlite()
         with self._sync_lock:
             if self._sync_sqlite_conn is not None:
                 try:
@@ -299,6 +318,35 @@ class PersistentCheckpointer(BaseCheckpointSaver[str]):
                 self._sync_stack = None
             self._sync_saver = None
 
+    def _stop_async_sqlite(self) -> None:
+        saver, self._async_saver = self._async_saver, None
+        if saver is None or self.settings.backend != "sqlite":
+            return
+        conn = getattr(saver, "conn", None)
+        stop = getattr(conn, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:  # pragma: no cover - best effort
+                logger.debug("[Checkpoint] Could not stop aiosqlite thread", exc_info=True)
+
+    async def aclose(self) -> None:
+        """Close both savers, awaiting the async one (API shutdown hook)."""
+        saver, self._async_saver = self._async_saver, None
+        stack, self._async_stack = self._async_stack, None
+        self._async_loop = None
+        try:
+            if stack is not None:
+                await stack.aclose()
+            elif saver is not None:
+                conn = getattr(saver, "conn", None)
+                close = getattr(conn, "close", None)
+                if callable(close):
+                    await close()
+        except Exception:  # pragma: no cover - shutdown is best effort
+            logger.debug("[Checkpoint] Could not close async saver", exc_info=True)
+        self.close()
+
     def describe(self) -> Dict[str, Any]:
         return {
             "backend": self.settings.backend,
@@ -306,6 +354,7 @@ class PersistentCheckpointer(BaseCheckpointSaver[str]):
             "target": self.settings.target,
             "wal": self.settings.wal_enabled if self.settings.backend == "sqlite" else None,
             "schema_version": self.settings.schema_version,
+            "degraded_reason": self.settings.degraded_reason,
         }
 
     # ── Sync API ────────────────────────────────────────────────────────────
@@ -414,6 +463,11 @@ def get_checkpointer(config: Optional[Mapping[str, Any]] = None) -> BaseCheckpoi
     if cached is not None:
         return cached
 
+    if settings.degraded_reason:
+        # Explicit failure (issue #33 D4): a silent SQLite fallback would make
+        # "shared checkpoints across instances" look fine while being local-only.
+        raise CheckpointConfigurationError(settings.degraded_reason)
+
     if settings.backend == "memory":
         from langgraph.checkpoint.memory import MemorySaver
 
@@ -461,7 +515,12 @@ def get_checkpointer(config: Optional[Mapping[str, Any]] = None) -> BaseCheckpoi
 
 
 def reset_checkpointer() -> None:
-    """Close and forget cached checkpointers (tests, shutdown, config change)."""
+    """Close and forget cached checkpointers (tests, shutdown, config change).
+
+    Closing matters for process exit: an ``aiosqlite`` connection runs a
+    non-daemon thread, so a process that used ``astream`` would otherwise hang
+    forever on interpreter shutdown.
+    """
     for checkpointer in list(_CHECKPOINTERS.values()):
         close = getattr(checkpointer, "close", None)
         if callable(close):
@@ -469,6 +528,22 @@ def reset_checkpointer() -> None:
                 close()
             except Exception:  # pragma: no cover - shutdown is best effort
                 logger.debug("[Checkpoint] Could not close checkpointer", exc_info=True)
+    _CHECKPOINTERS.clear()
+
+
+async def areset_checkpointer() -> None:
+    """Async variant of :func:`reset_checkpointer` (awaits the async saver close)."""
+    for checkpointer in list(_CHECKPOINTERS.values()):
+        aclose = getattr(checkpointer, "aclose", None)
+        try:
+            if callable(aclose):
+                await aclose()
+            else:  # pragma: no cover - MemorySaver has nothing to close
+                close = getattr(checkpointer, "close", None)
+                if callable(close):
+                    close()
+        except Exception:  # pragma: no cover - shutdown is best effort
+            logger.debug("[Checkpoint] Could not close checkpointer", exc_info=True)
     _CHECKPOINTERS.clear()
 
 

@@ -32,6 +32,7 @@ from tradingagents.graph.checkpointing import (
     checkpoint_schema_status,
     drop_checkpoint_schema,
     init_checkpoint_schema,
+    postgres_saver_available,
     resolve_settings,
 )
 
@@ -48,6 +49,16 @@ def _build_settings(args: argparse.Namespace) -> CheckpointSettings:
         settings = replace(settings, postgres_url=args.url)
     if settings.backend == "memory":
         raise CheckpointConfigurationError("the memory backend has no schema to manage")
+    if settings.degraded_reason:
+        raise CheckpointConfigurationError(settings.degraded_reason)
+    if settings.backend == "postgres" and not postgres_saver_available():
+        raise CheckpointConfigurationError(
+            "The postgres backend needs 'pip install langgraph-checkpoint-postgres psycopg'"
+        )
+    if settings.backend == "postgres" and not settings.postgres_url:
+        raise CheckpointConfigurationError(
+            "A Postgres URL is required (TA_CHECKPOINT_POSTGRES_URL or a postgresql:// DATABASE_URL)"
+        )
     return settings
 
 
@@ -78,7 +89,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         settings = _build_settings(args)
         report = run(args.command, settings)
-    except CheckpointConfigurationError as exc:
+    except (CheckpointConfigurationError, ModuleNotFoundError, ImportError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
 

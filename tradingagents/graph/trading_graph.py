@@ -34,9 +34,11 @@ from tradingagents.agents.utils.agent_utils import (
 from .conditional_logic import ConditionalLogic
 from .checkpointing import (
     aget_checkpoint_snapshot,
+    ahas_pending_checkpoint as _ahas_pending_checkpoint,
     describe_checkpointer,
     get_checkpointer,
     get_checkpoint_snapshot,
+    has_pending_checkpoint as _has_pending_checkpoint,
 )
 from .data_collector import DataCollector
 from .intent_parser import parse_intent
@@ -158,13 +160,16 @@ class TradingAgentsGraph:
         return await aget_checkpoint_snapshot(self.graph, thread_id)
 
     def has_pending_checkpoint(self, thread_id: str) -> bool:
-        """True when ``thread_id`` has stored work left to resume."""
-        snapshot = get_checkpoint_snapshot(self.graph, thread_id)
-        return snapshot is not None and bool(getattr(snapshot, "next", ()))
+        """True when ``thread_id`` has stored work left to resume.
+
+        Delegates to :func:`checkpointing.has_pending_checkpoint` so a storage
+        read failure degrades conservatively (start a fresh run) instead of
+        failing every new job.
+        """
+        return _has_pending_checkpoint(self.graph, thread_id)
 
     async def ahas_pending_checkpoint(self, thread_id: str) -> bool:
-        snapshot = await aget_checkpoint_snapshot(self.graph, thread_id)
-        return snapshot is not None and bool(getattr(snapshot, "next", ()))
+        return await _ahas_pending_checkpoint(self.graph, thread_id)
 
     def _get_provider_kwargs(self) -> Dict[str, Any]:
         """Get provider-specific kwargs for LLM client creation."""

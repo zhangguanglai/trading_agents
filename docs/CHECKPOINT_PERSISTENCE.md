@@ -8,7 +8,7 @@
 | 项 | 取值 |
 |---|---|
 | 存储键 | `thread_id = job_id`（与 `jobs` 表主键、Langfuse trace 名一致） |
-| 主路径 | `POSTGRES_URL` → `PostgresSaver` / `AsyncPostgresSaver` |
+| 主路径 | `TA_CHECKPOINT_POSTGRES_URL`（未设置时复用 `postgresql://` 开头的 `DATABASE_URL`）→ `PostgresSaver` / `AsyncPostgresSaver` |
 | 过渡路径 | `SqliteSaver` / `AsyncSqliteSaver` + WAL |
 | 恢复入口 | `api/analysis_runner.py`：检测到该 `thread_id` 还有未执行节点时，以 `None` 输入续跑 |
 | 历史节点 | `GET /v1/jobs/{job_id}/checkpoints`（按 `job_id` 列出 checkpoint 历史） |
@@ -25,9 +25,10 @@
 
 解析规则：
 
-- `auto`：有 Postgres URL **且** `langgraph-checkpoint-postgres`（含 `psycopg`）可导入 → Postgres；否则 SQLite。
-- 显式 `postgres`：URL 或可选包缺失时抛 `CheckpointConfigurationError`，不会静默降级。
-- 显式 `sqlite`：路径不可写时同样抛错。
+- `auto`：有 Postgres URL **且** `langgraph-checkpoint-postgres`（含 `psycopg`）可导入 → Postgres；没有 URL → SQLite。
+- `auto` 下**配置了 Postgres URL 但缺可选包**：不再静默回落 SQLite，而是抛 `CheckpointConfigurationError` 让启动失败。原因：多主机部署下静默回落会让「多实例共享可见」失效却不报警；若确实只要单机 SQLite，请显式设置 `TA_CHECKPOINT_BACKEND=sqlite`。
+- 显式 `postgres`：URL 或可选包缺失时抛 `CheckpointConfigurationError`。
+- 显式 `sqlite`：路径不可写时抛错。
 - `memory`：仅显式指定才会使用，日志会给出「重启即丢失」告警。
 
 ## 3. 为什么本期退回 SQLite + WAL
@@ -65,13 +66,18 @@ uv run python scripts/checkpoint_schema.py drop --yes # 回滚：删除 checkpoi
 
 ## 6. 续跑语义
 
+- 写入持久性：`propagator.get_graph_args()` 统一传 `durability="sync"`，`invoke/stream` 与 `ainvoke/astream` 都在进入下一节点前把 checkpoint 落盘；LangGraph 默认的 `"async"` 会在后台写，SIGKILL 会丢掉最后一个已完成节点。
 - 只有「还有未执行节点」的 thread 才会被恢复（`snapshot.next` 非空）。已完成的 thread 视为新的一轮，仍使用 `create_initial_state`。
 - 恢复时以 `None` 作为图输入，LangGraph 从最后一个 checkpoint 继续：已完成的 Agent 不会重跑，正在执行时崩溃的节点会重跑（必须如此）。
+- 重试已完成的同一 `job_id` 时会先清理旧 thread（`adiscard_thread`），否则 `operator.add` 类通道会重复累加上一轮结果。
 - 续跑会推送 `job.resumed` SSE 事件，日志带 `[Checkpoint] ... resuming ...`，便于与 `job_events` 对齐。
+- 存储读失败（例如数据库短暂不可用）按保守策略降级为「不续跑、按新任务执行」，不会让新任务启动即失败。
 - Langfuse trace 不是恢复点：它用于分析调用链，业务状态真相仍是 checkpoint + `jobs` 表（见 #35）。
 
 ## 7. 降级与运维
 
+- 配置了 Postgres URL 但缺 `langgraph-checkpoint-postgres`：启动即失败（见第 2 节），避免多主机下静默退化为单机 SQLite。
 - `auto` 模式下 SQLite 路径不可写：记 error 日志并退回 `MemorySaver`，任务仍可跑但**中断不可续跑**。
 - 多实例使用 SQLite 时，所有实例必须指向同一文件（共享卷）并保持 WAL 开启；跨主机请切 Postgres。
+- 进程退出：API 在 lifespan shutdown 中调用 `areset_checkpointer()` 关闭 async saver；同步退出路径（测试/批处理）可调用 `reset_checkpointer()`。aiosqlite 的工作线程非 daemon，不关闭会导致进程退出挂起。
 - checkpoint 会随任务累积，可按需清理：`scripts/checkpoint_schema.py drop --yes` 会清空全部历史（谨慎用于生产）。
