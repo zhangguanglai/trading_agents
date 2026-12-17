@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -26,6 +27,13 @@ from api.main import (
     dispatch_job,
 )
 from api.services import report_service
+from tradingagents.graph.checkpointing import (
+    describe_checkpointer,
+    get_checkpointer,
+    list_thread_checkpoints,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["jobs"])
 
@@ -107,6 +115,40 @@ def stream_job_events(job_id: str, current_user: UserDB = Depends(_require_api_u
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get("/v1/jobs/{job_id}/checkpoints")
+def list_job_checkpoints(
+    job_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    current_user: UserDB = Depends(_require_api_user),
+) -> Dict[str, Any]:
+    """List the persisted LangGraph checkpoints of a job (issue #33).
+
+    ``thread_id`` equals ``job_id``, so the history is readable after an API
+    restart and from any instance that shares the checkpoint storage.
+    """
+    _require_job_owner(job_id, current_user)
+    try:
+        checkpointer = get_checkpointer()
+        entries = list_thread_checkpoints(checkpointer, job_id, limit=limit)
+        info = describe_checkpointer(checkpointer)
+    except Exception as exc:  # pragma: no cover - degraded mode without storage
+        logger.warning("Could not read checkpoints for job %s: %s", job_id, exc)
+        return {
+            "job_id": job_id,
+            "thread_id": job_id,
+            "available": False,
+            "checkpoints": [],
+        }
+    return {
+        "job_id": job_id,
+        "thread_id": job_id,
+        "available": True,
+        "backend": info.get("backend"),
+        "checkpoint_count": len(entries),
+        "checkpoints": entries,
+    }
 
 
 @router.post("/v1/jobs/{job_id}/retry", response_model=JobStatusResponse)

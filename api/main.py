@@ -162,6 +162,7 @@ from api.database import get_db_ctx  # noqa: F401  (accessed lazily as api.main.
 from api.services.auth_service import is_production, validate_production_config
 
 from tradingagents.default_config import DEFAULT_CONFIG  # noqa: F401  (re-exported for tests / patch targets)
+from tradingagents.graph.checkpointing import areset_checkpointer
 from tradingagents.graph.data_collector import DataCollector
 
 # 全局共享 DataCollector：同一 ticker+date 的数据只拉一次，所有 job 复用缓存
@@ -285,6 +286,12 @@ async def lifespan(app: FastAPI):
     yield
     _log("Shutting down: Cleaning up resources...")
     await stop_job_queue()
+    # Release the checkpoint saver: aiosqlite keeps a non-daemon thread, so a
+    # process that ran any `astream` job would otherwise hang on exit.
+    try:
+        await areset_checkpointer()
+    except Exception as exc:  # pragma: no cover - shutdown must not raise
+        _log(f"Could not close checkpoint saver: {exc}")
     _executor.shutdown(wait=True)
     if new_default_executor is not None:
         new_default_executor.shutdown(wait=False)

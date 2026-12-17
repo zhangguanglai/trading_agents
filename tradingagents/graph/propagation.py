@@ -132,4 +132,9 @@ class Propagator:
         return {
             "stream_mode": "values",
             "config": config,
+            # LangGraph defaults to durability="async": the newest checkpoint is
+            # written in the background, so a SIGKILL loses the last completed
+            # node and the resume repeats it.  "sync" persists before the next
+            # node starts; it applies to invoke/stream and ainvoke/astream alike.
+            "durability": "sync",
         }

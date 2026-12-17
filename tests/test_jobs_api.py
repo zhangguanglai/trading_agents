@@ -8,12 +8,16 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.graph import END, START, StateGraph
+from typing import TypedDict
 
 from api import task_service
 from api.database import UserDB, get_db_ctx, init_db
 from api.job_state import JobErrorCode
 from api.main import app
 from api.services import auth_service
+from tradingagents.graph import checkpointing
+from tradingagents.graph.checkpointing import get_checkpointer, thread_config
 
 PARAMS = {"kind": "analyze", "request": {"symbol": "600519.SH", "trade_date": "2026-01-05", "dry_run": False}}
 
@@ -128,3 +132,64 @@ def test_retry_endpoint_dispatches_on_a_real_event_loop(client_and_user, monkeyp
     # from earlier tests which the lifespan queue can also dispatch.
     assert [call for call in calls if call[0] == job_id] == [(job_id, "600519.SH")]
     assert task_service.load_job(job_id)["status"] == "completed"
+
+
+class _DemoState(TypedDict, total=False):
+    log: list[str]
+
+
+def _demo_node(state: _DemoState) -> dict:
+    return {"log": list(state.get("log") or []) + ["agent"]}
+
+
+def _write_demo_checkpoint(job_id: str) -> None:
+    """Store checkpoints for ``job_id`` through a throwaway graph."""
+    graph = StateGraph(_DemoState)
+    graph.add_node("agent", _demo_node)
+    graph.add_edge(START, "agent")
+    graph.add_edge("agent", END)
+    graph.compile(checkpointer=get_checkpointer()).invoke({"log": []}, thread_config(job_id))
+
+
+@pytest.fixture
+def isolated_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.setenv(checkpointing.BACKEND_ENV, "sqlite")
+    monkeypatch.setenv(checkpointing.SQLITE_PATH_ENV, str(tmp_path / "checkpoints.sqlite"))
+    checkpointing.reset_checkpointer()
+    yield
+    checkpointing.reset_checkpointer()
+
+
+def test_job_checkpoints_endpoint_lists_persisted_history(client_and_user, isolated_checkpoints):
+    """Issue #33: the history of ``thread_id == job_id`` is readable via the API."""
+    client, headers, user_id = client_and_user
+    job_id = uuid4().hex
+    task_service.create_job(job_id, user_id=user_id, symbol="600519.SH", trade_date="2026-01-05", params=PARAMS)
+    _write_demo_checkpoint(job_id)
+
+    response = client.get(f"/v1/jobs/{job_id}/checkpoints", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["thread_id"] == job_id
+    assert body["available"] is True
+    assert body["backend"] == "sqlite"
+    assert body["checkpoint_count"] >= 2
+    assert body["checkpoints"][0]["checkpoint_id"]
+    assert body["checkpoints"][0]["step"] >= 1
+
+    # An unrelated job has no checkpoints but is still a valid query.
+    empty_id = uuid4().hex
+    task_service.create_job(empty_id, user_id=user_id, symbol="600519.SH", trade_date="2026-01-05", params=PARAMS)
+    empty = client.get(f"/v1/jobs/{empty_id}/checkpoints", headers=headers).json()
+    assert empty["checkpoint_count"] == 0
+    assert empty["checkpoints"] == []
+
+
+def test_job_checkpoints_endpoint_hides_other_users_jobs(client_and_user, isolated_checkpoints):
+    client, headers, _user_id = client_and_user
+    other_user_id = uuid4().hex
+    job_id = uuid4().hex
+    task_service.create_job(job_id, user_id=other_user_id, symbol="600519.SH", trade_date="2026-01-05", params=PARAMS)
+    _write_demo_checkpoint(job_id)
+
+    assert client.get(f"/v1/jobs/{job_id}/checkpoints", headers=headers).status_code == 404
