@@ -103,6 +103,12 @@ from api.job_runtime import (  # noqa: F401
     _sse_pack,
     _stream_job_events,
     _require_job_owner,
+    enqueue_job,
+    dispatch_job,
+    cancel_job_task,
+    get_job_queue,
+    start_job_queue,
+    stop_job_queue,
 )
 
 # Re-export analysis runner from api.analysis_runner.
@@ -256,6 +262,9 @@ async def lifespan(app: FastAPI):
     if not os.getenv("REDIS_URL"):
         store.clear()
     _background_tasks.clear()
+    # Persistent queue: recovers pending jobs and orphaned `running` rows from a
+    # previous process, then keeps polling for due retries.
+    await start_job_queue()
 
     # Security: warn loudly if using default secret key
     if not os.getenv("TA_APP_SECRET_KEY"):
@@ -275,6 +284,7 @@ async def lifespan(app: FastAPI):
     _log("Stock map will be lazy-loaded from local cache on first use.")
     yield
     _log("Shutting down: Cleaning up resources...")
+    await stop_job_queue()
     _executor.shutdown(wait=True)
     if new_default_executor is not None:
         new_default_executor.shutdown(wait=False)

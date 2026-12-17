@@ -77,6 +77,11 @@ class ApiService {
         return this.request(`/v1/jobs/${jobId}/result`)
     }
 
+    /** 手动重试失败/已取消的任务（复用原 job_id；409 = 无参数快照或状态不允许） */
+    async retryJob(jobId: string): Promise<JobStatus> {
+        return this.request<JobStatus>(`/v1/jobs/${jobId}/retry`, { method: 'POST' })
+    }
+
     async getKline(symbol: string, startDate?: string, endDate?: string): Promise<KlineResponse> {
         const params = new URLSearchParams({ symbol })
         if (startDate) params.append('start_date', startDate)

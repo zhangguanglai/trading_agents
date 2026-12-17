@@ -78,7 +78,7 @@ interface AnalysisState {
     // Loading States
     isAnalyzing: boolean
     isConnected: boolean
-    analysisRunState: 'idle' | 'running' | 'completed' | 'failed'
+    analysisRunState: 'idle' | 'running' | 'completed' | 'failed' | 'cancelled'
     analysisRunError: string | null
     analysisOvertimeNotice: string | null
 
@@ -108,7 +108,7 @@ interface AnalysisState {
     }) => void
     setIsAnalyzing: (isAnalyzing: boolean) => void
     setIsConnected: (isConnected: boolean) => void
-    setAnalysisRunState: (state: 'idle' | 'running' | 'completed' | 'failed', error?: string | null) => void
+    setAnalysisRunState: (state: 'idle' | 'running' | 'completed' | 'failed' | 'cancelled', error?: string | null) => void
     setAnalysisOvertimeNotice: (notice: string | null) => void
     setCurrentHorizon: (horizon: string | null) => void
     addChatMessage: (message: ChatMessage) => void
@@ -438,7 +438,7 @@ export const useAnalysisStore = create<AnalysisState>()(persist((set) => ({
 
     setAnalysisRunState: (analysisRunState, error = null) => set({
         analysisRunState,
-        analysisRunError: analysisRunState === 'failed' ? error : null,
+        analysisRunError: analysisRunState === 'failed' || analysisRunState === 'cancelled' ? error : null,
         ...(analysisRunState === 'running' ? {} : { analysisOvertimeNotice: null }),
     }),
 

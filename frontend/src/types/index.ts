@@ -104,9 +104,11 @@ export interface AnalysisResponse {
     created_at: string
 }
 
+export type JobStatusValue = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
+
 export interface JobStatus {
     job_id: string
-    status: 'pending' | 'running' | 'completed' | 'failed'
+    status: JobStatusValue
     created_at: string
     started_at?: string
     finished_at?: string
@@ -118,6 +120,16 @@ export interface JobStatus {
     waiting_ahead_count?: number | null
     scheduled_running_count?: number | null
     scheduled_concurrency_limit?: number | null
+    // Persisted lifecycle fields (Issue #32)
+    phase?: string | null
+    progress?: number
+    error_code?: string | null
+    error_message?: string | null
+    retry_count?: number
+    max_retries?: number
+    retryable?: boolean
+    next_retry_at?: string | null
+    can_retry?: boolean
 }
 
 // SSE Event Types
@@ -127,6 +139,9 @@ export type SSEEventType =
     | 'job.overtime'
     | 'job.completed'
     | 'job.failed'
+    | 'job.cancelled'
+    | 'job.retry'
+    | 'job.retry_scheduled'
     | 'agent.status'
     | 'agent.message'
     | 'agent.tool_call'

@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 
 import {
     classifyRecoveredJobStatus,
+    formatJobError,
+    formatJobPhase,
     getJobLifecycleUpdate,
+    getRetryCountdownSeconds,
     hasRecoveryPollingReachedLimit,
     RECOVERY_POLL_MAX_ATTEMPTS,
 } from '@/utils/jobLifecycle'
@@ -62,5 +65,69 @@ describe('classifyRecoveredJobStatus', () => {
         expect(classifyRecoveredJobStatus('failed', 'GLM API authentication failed')).toBe('failed')
         expect(classifyRecoveredJobStatus('completed')).toBe('completed')
         expect(classifyRecoveredJobStatus('running')).toBe('running')
+    })
+})
+
+describe('Issue #32 lifecycle events', () => {
+    it('treats a cancelled recovery status as terminal instead of polling for hours', () => {
+        expect(classifyRecoveredJobStatus('cancelled')).toBe('cancelled')
+    })
+
+    it('maps job.cancelled onto a terminal run state with the cancel reason', () => {
+        expect(getJobLifecycleUpdate('job.cancelled', {
+            error_code: 'CANCELLED',
+            error_message: '用户已取消任务',
+        })).toEqual({
+            isAnalyzing: false,
+            runState: 'cancelled',
+            overtimeNotice: null,
+            errorMessage: '用户已取消任务',
+        })
+
+        expect(getJobLifecycleUpdate('job.cancelled')?.errorMessage).toBe('任务已取消。')
+    })
+
+    it('keeps job.retry running and surfaces the attempt count', () => {
+        expect(getJobLifecycleUpdate('job.retry', { retry_count: 2 })).toMatchObject({
+            isAnalyzing: true,
+            runState: 'running',
+        })
+        expect(getJobLifecycleUpdate('job.retry', { retry_count: 2 })?.overtimeNotice)
+            .toContain('第 2 次重试')
+    })
+
+    it('announces the countdown for a scheduled retry', () => {
+        const update = getJobLifecycleUpdate('job.retry_scheduled', {
+            retry_count: 1,
+            next_retry_at: new Date(Date.now() + 30_000).toISOString(),
+        })
+        expect(update).toMatchObject({ isAnalyzing: true, runState: 'running' })
+        expect(update?.overtimeNotice).toMatch(/将在 \d+ 秒后自动重试/)
+    })
+})
+
+describe('job lifecycle formatting', () => {
+    it('combines error_code and error_message for failed jobs', () => {
+        expect(formatJobError({
+            error_code: 'TIMEOUT',
+            error_message: '任务超时（超过 1800 秒）',
+        })).toBe('TIMEOUT: 任务超时（超过 1800 秒）')
+        expect(formatJobError({ error_message: '只返回消息' })).toBe('只返回消息')
+        expect(formatJobError({ error: 'legacy error' })).toBe('legacy error')
+        expect(formatJobError({})).toBeNull()
+    })
+
+    it('translates persisted phases and falls back to the raw value', () => {
+        expect(formatJobPhase('risk_assessment')).toBe('风险评估')
+        expect(formatJobPhase('custom_phase')).toBe('custom_phase')
+        expect(formatJobPhase(null)).toBe('分析中')
+    })
+
+    it('computes the retry countdown from next_retry_at', () => {
+        const now = Date.parse('2026-12-17T10:00:00Z')
+        expect(getRetryCountdownSeconds('2026-12-17T10:00:30Z', now)).toBe(30)
+        expect(getRetryCountdownSeconds('2026-12-17T09:59:00Z', now)).toBe(0)
+        expect(getRetryCountdownSeconds(null, now)).toBeNull()
+        expect(getRetryCountdownSeconds('not-a-date', now)).toBeNull()
     })
 })

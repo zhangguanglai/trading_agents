@@ -83,7 +83,7 @@ class BatchScheduledTriggerResponse(BaseModel):
 
 class JobStatusResponse(BaseModel):
     job_id: str
-    status: Literal["pending", "running", "completed", "failed"]
+    status: Literal["pending", "running", "completed", "failed", "cancelled"]
     created_at: str
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
@@ -95,6 +95,16 @@ class JobStatusResponse(BaseModel):
     waiting_ahead_count: Optional[int] = None
     scheduled_running_count: Optional[int] = None
     scheduled_concurrency_limit: Optional[int] = None
+    # ── Persisted lifecycle (Issue #32) ──
+    phase: Optional[str] = None
+    progress: int = 0
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    retry_count: int = 0
+    max_retries: int = 0
+    retryable: bool = False
+    next_retry_at: Optional[str] = None
+    can_retry: bool = False
 
 
 class ChatMessage(BaseModel):

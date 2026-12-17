@@ -14,10 +14,12 @@ import traceback
 from typing import Any, Callable, Dict, List, Optional
 
 from api.database import get_db_ctx
+from api.job_state import InvalidJobTransition
 from api.runtime_config import _build_runtime_config
 from api.schemas import AnalyzeRequest
 from api.services import report_service
 from api.stock_map import _normalize_symbol
+from api import task_service
 from api.job_runtime import (
     ANALYST_AGENT_NAMES,
     ANALYST_ORDER,
@@ -269,6 +271,7 @@ async def _run_job(
                     job_id,
                     status="failed",
                     error=err_msg,
+                    error_code="TIMEOUT",
                     overtime=False,
                     overtime_at=None,
                     finished_at=utcnow_iso(),
@@ -301,14 +304,19 @@ async def _run_job(
         # failures before its try block (initialisation/configuration) as well.
         err_msg = f"{type(exc).__name__}: {exc}"
         _log(f"[Job {job_id}] failed: {err_msg}")
-        set_job(
-            job_id,
-            status="failed",
-            error=err_msg,
-            overtime=False,
-            overtime_at=None,
-            finished_at=utcnow_iso(),
-        )
+        try:
+            set_job(
+                job_id,
+                status="failed",
+                error=err_msg,
+                overtime=False,
+                overtime_at=None,
+                finished_at=utcnow_iso(),
+            )
+        except InvalidJobTransition:
+            # The job was cancelled (or already finalized) while the wrapper was
+            # unwinding; do not overwrite an explicit terminal state.
+            _log(f"[Job {job_id}] already terminal; not overwriting with failure")
         try:
             with db_ctx() as db:
                 report_service.mark_report_failed(db, job_id, err_msg)
@@ -371,7 +379,14 @@ async def _run_job_inner(
 
     config = await asyncio.to_thread(_init_and_configure)
 
-    _set_job(job_id, status="running", started_at=_utcnow_iso(), symbol=normalized_symbol)
+    _set_job(
+        job_id,
+        status="running",
+        started_at=_utcnow_iso(),
+        symbol=normalized_symbol,
+        phase="initializing",
+        progress=5,
+    )
 
     _emit_job_event(
         job_id,
@@ -423,6 +438,7 @@ async def _run_job_inner(
         _log(
             f"[Checkpoint] Job {job_id}: TradingAgentsGraph initialized (selected_analysts={request.selected_analysts})"
         )
+        task_service.mark_phase(job_id, "analysis")
         final_state: Optional[Dict[str, Any]] = None
 
         # 强制单周期：多个 horizon 时只取第一个，避免 dual-horizon 双倍开销
@@ -1111,15 +1127,19 @@ async def _run_job_inner(
         _log(f"[Timer] TOTAL Job execution (single_horizon) took {time.time() - job_start_t:.2f}s")
     except Exception as exc:
         err_msg = _humanize_analysis_error(f"{type(exc).__name__}: {exc}")
-        _set_job(
-            job_id,
-            status="failed",
-            error=err_msg,
-            overtime=False,
-            overtime_at=None,
-            traceback=traceback.format_exc(),
-            finished_at=_utcnow_iso(),
-        )
+        try:
+            _set_job(
+                job_id,
+                status="failed",
+                error=err_msg,
+                overtime=False,
+                overtime_at=None,
+                traceback=traceback.format_exc(),
+                finished_at=_utcnow_iso(),
+            )
+        except InvalidJobTransition:
+            _log(f"[Job {job_id}] already terminal; not overwriting with failure")
+            return
 
         # ── Persistent failure recording (short-lived session) ──
         try:

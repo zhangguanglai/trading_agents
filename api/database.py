@@ -488,6 +488,72 @@ class FeedbackDB(Base):
     )
 
 
+def _utcnow_naive() -> datetime:
+    """Naive UTC timestamp.
+
+    SQLite stores DateTime as text, and mixing naive/aware values breaks
+    lexicographic comparisons used by lease/retry queries, so every persisted
+    timestamp goes through this helper.
+    """
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class JobDB(Base):
+    """Persisted analysis job (pending / running / completed / failed / cancelled).
+
+    The job store (memory/Redis) stays the transport for SSE and fast polling;
+    this table is the durable source of truth, enabling status queries after a
+    restart and recovery of unfinished work.
+    """
+
+    __tablename__ = "jobs"
+
+    id = Column(String(36), primary_key=True, index=True)
+    user_id = Column(String(64), index=True, nullable=True)
+    status = Column(String(20), nullable=False, default="pending", server_default="pending", index=True)
+    phase = Column(String(32), nullable=True)
+    progress = Column(Integer, nullable=False, default=0, server_default="0")
+    error_code = Column(String(40), nullable=True)
+    error_message = Column(Text, nullable=True)
+    retry_count = Column(Integer, nullable=False, default=0, server_default="0")
+    max_retries = Column(Integer, nullable=False, default=2, server_default="2")
+    next_retry_at = Column(DateTime, nullable=True)
+    # Worker lease: prevents two processes from running the same recovered job.
+    lease_owner = Column(String(64), nullable=True, index=True)
+    lease_expires_at = Column(DateTime, nullable=True)
+    # Incremented on every accepted transition; also used as the event dedupe key.
+    version = Column(Integer, nullable=False, default=1, server_default="1")
+    request_source = Column(String(32), nullable=True)
+    symbol = Column(String(20), nullable=True)
+    trade_date = Column(String(10), nullable=True)
+    # Parameter snapshot (JSON) so the queue can rebuild the run after a restart.
+    params = Column(JSON, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
+    updated_at = Column(DateTime, nullable=False, default=_utcnow_naive, onupdate=_utcnow_naive)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+
+
+class JobEventDB(Base):
+    """Durable lifecycle event log for a job (SSE reuses the same payloads).
+
+    ``dedupe_key`` plus the unique constraint makes event persistence idempotent:
+    a re-delivered terminal event is written once even if the runner, a retry,
+    or a second worker repeats the same transition.
+    """
+
+    __tablename__ = "job_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    job_id = Column(String(36), index=True, nullable=False)
+    event = Column(String(64), nullable=False)
+    dedupe_key = Column(String(128), nullable=False)
+    payload = Column(JSON, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=_utcnow_naive)
+
+    __table_args__ = (UniqueConstraint("job_id", "dedupe_key", name="uq_job_events_job_dedupe"),)
+
+
 class ImportedPortfolioPositionDB(Base):
     """Imported current holdings snapshot plus recent trade points for a symbol."""
 

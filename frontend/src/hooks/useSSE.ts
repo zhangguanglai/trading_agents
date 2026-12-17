@@ -60,7 +60,7 @@ export function useSSE(jobId: string | null) {
             const lifecycleUpdate = getJobLifecycleUpdate(eventType, data)
             if (lifecycleUpdate) {
                 setIsAnalyzing(lifecycleUpdate.isAnalyzing)
-                setAnalysisRunState(lifecycleUpdate.runState, eventType === 'job.failed' ? String(data.error || '未知错误') : null)
+                setAnalysisRunState(lifecycleUpdate.runState, lifecycleUpdate.errorMessage ?? null)
                 setAnalysisOvertimeNotice(lifecycleUpdate.overtimeNotice)
             }
 
@@ -133,19 +133,70 @@ export function useSSE(jobId: string | null) {
                         })
                         break
                     }
+                    if (data.retryable === true) {
+                        // 可重试失败会自动重新排队，保持连接等待 job.retry 事件
+                        addChatMessage({
+                            id: `job-failed-${Date.now()}`,
+                            role: 'system',
+                            content: `任务失败（${lifecycleUpdate?.errorMessage || '可重试错误'}），已安排自动重试`,
+                            timestamp: new Date().toISOString()
+                        })
+                        break
+                    }
                     isTerminalRef.current = true
                     setIsAnalyzing(false)
                     addChatMessage({
                         id: `job-failed-${Date.now()}`,
                         role: 'system',
-                        content: `❌ 分析失败: ${String(data.error || '未知错误')}`,
+                        content: `❌ 分析失败: ${lifecycleUpdate?.errorMessage || String(data.error || '未知错误')}`,
                         timestamp: new Date().toISOString()
                     })
                     addLog({
                         id: Date.now().toString(),
                         timestamp: new Date().toISOString(),
                         type: 'error',
-                        content: `Analysis failed: ${String(data.error || 'unknown error')}`
+                        content: `Analysis failed: ${lifecycleUpdate?.errorMessage || String(data.error || 'unknown error')}`
+                    })
+                    break
+
+                case 'job.cancelled':
+                    isTerminalRef.current = true
+                    setIsAnalyzing(false)
+                    addChatMessage({
+                        id: `job-cancelled-${Date.now()}`,
+                        role: 'system',
+                        content: `⏹ 任务已取消：${lifecycleUpdate?.errorMessage || '任务已取消'}`,
+                        timestamp: new Date().toISOString()
+                    })
+                    addLog({
+                        id: Date.now().toString(),
+                        timestamp: new Date().toISOString(),
+                        type: 'system',
+                        content: 'Analysis job cancelled'
+                    })
+                    break
+
+                case 'job.retry':
+                    addChatMessage({
+                        id: `job-retry-${Date.now()}`,
+                        role: 'system',
+                        content: `🔄 ${lifecycleUpdate?.overtimeNotice || '任务正在重试中，请稍候...'}`,
+                        timestamp: new Date().toISOString()
+                    })
+                    addLog({
+                        id: Date.now().toString(),
+                        timestamp: new Date().toISOString(),
+                        type: 'system',
+                        content: 'Analysis job retry requested'
+                    })
+                    break
+
+                case 'job.retry_scheduled':
+                    addChatMessage({
+                        id: `job-retry-scheduled-${Date.now()}`,
+                        role: 'system',
+                        content: `⏳ ${lifecycleUpdate?.overtimeNotice || '已安排自动重试，请稍候...'}`,
+                        timestamp: new Date().toISOString()
                     })
                     break
 
@@ -225,6 +276,9 @@ export function useSSE(jobId: string | null) {
             'job.overtime',
             'job.completed',
             'job.failed',
+            'job.cancelled',
+            'job.retry',
+            'job.retry_scheduled',
             'agent.status',
             'agent.snapshot',
             'agent.message',

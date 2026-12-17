@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 import api.main as _main
+from api import task_service
 from api.database import UserDB, get_db
 from api.dependencies import _require_api_user
 from api.main import (
@@ -22,7 +23,6 @@ from api.main import (
     _emit_job_event,
     _extract_scheduled_update_kwargs,
     _get_reverse_stock_map_cached_only,
-    _set_job,
     _utcnow_iso,
 )
 from api.services import scheduled_service
@@ -146,14 +146,16 @@ async def trigger_scheduled_analyses_batch(
 
         now = _utcnow_iso()
         job_id = uuid4().hex
-        _set_job(
+        task_service.create_job(
             job_id,
-            job_id=job_id,
-            status="pending",
-            created_at=now,
+            user_id=current_user.id,
             symbol=task["symbol"],
             trade_date=actual_trade_date,
-            user_id=current_user.id,
+            params={
+                "kind": "scheduled",
+                "task": task_snapshot,
+                "requested_trade_date": requested_trade_date,
+            },
             request_source="scheduled_manual_batch",
         )
         _emit_job_event(
@@ -161,13 +163,11 @@ async def trigger_scheduled_analyses_batch(
             "job.queued",
             {"job_id": job_id, "symbol": task["symbol"], "trade_date": actual_trade_date},
         )
-        _main._create_tracked_task(
-            _main._run_scheduled_analysis_once(
-                task_snapshot,
-                requested_trade_date,
-                job_id,
-            )
-        )
+        coro = _main._run_scheduled_analysis_once(task_snapshot, requested_trade_date, job_id)
+        if task_service.claim_job(job_id):
+            _main._create_tracked_task(coro)
+        else:
+            coro.close()
 
         jobs.append(
             {
@@ -210,14 +210,17 @@ async def trigger_scheduled_analysis_once(
     task_snapshot["user_id"] = current_user.id
     task_snapshot["manual_user_context"] = _build_manual_imported_user_context(db, current_user.id, task["symbol"])
 
-    _set_job(
+    coro = _main._run_scheduled_analysis_once(task_snapshot, requested_trade_date, job_id)
+    task_service.create_job(
         job_id,
-        job_id=job_id,
-        status="pending",
-        created_at=now,
+        user_id=current_user.id,
         symbol=task["symbol"],
         trade_date=actual_trade_date,
-        user_id=current_user.id,
+        params={
+            "kind": "scheduled",
+            "task": task_snapshot,
+            "requested_trade_date": requested_trade_date,
+        },
         request_source="scheduled_manual",
     )
     _emit_job_event(
@@ -225,13 +228,10 @@ async def trigger_scheduled_analysis_once(
         "job.queued",
         {"job_id": job_id, "symbol": task["symbol"], "trade_date": actual_trade_date},
     )
-    _main._create_tracked_task(
-        _main._run_scheduled_analysis_once(
-            task_snapshot,
-            requested_trade_date,
-            job_id,
-        )
-    )
+    if task_service.claim_job(job_id):
+        _main._create_tracked_task(coro)
+    else:
+        coro.close()
     return AnalyzeResponse(job_id=job_id, status="pending", created_at=now)
 
 

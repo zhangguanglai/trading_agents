@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 import api.main as _main
+from api import task_service
 from api.database import UserDB, get_db_ctx
 from api.dependencies import _require_api_user
 from api.main import (
@@ -28,9 +29,9 @@ from api.main import (
     _log,
     _run_job,
     _search_cn_stock_by_name,
-    _set_job,
     _stream_job_events,
     _utcnow_iso,
+    enqueue_job,
 )
 from tradingagents.dataflows.trade_calendar import cn_today_str
 
@@ -53,32 +54,20 @@ async def analyze(
 
     job_id = uuid4().hex
     now = _utcnow_iso()
-    _set_job(
+    task_service.create_job(
         job_id,
-        job_id=job_id,
         user_id=current_user.id,
-        status="pending",
-        created_at=now,
-        started_at=None,
-        finished_at=None,
         symbol=request.symbol,
         trade_date=request.trade_date,
-        error=None,
-        overtime=False,
-        overtime_at=None,
-        result=None,
-        decision=None,
-    )
-    _emit_job_event(
-        job_id,
-        "job.created",
-        {"job_id": job_id, "symbol": request.symbol, "trade_date": request.trade_date},
+        params={"kind": "analyze", "request": request.model_dump(mode="json")},
+        request_source="api",
     )
     if request.dry_run:
+        task_service.claim_job(job_id)
         await _run_job(job_id, request, True, True, current_user.id, "api")
         final_status = _get_job(job_id).get("status", "completed")
         return AnalyzeResponse(job_id=job_id, status=final_status, created_at=now)
-    _create_tracked_task(_run_job(job_id, request, True, True, current_user.id, "api"))
+    enqueue_job(job_id, _run_job(job_id, request, True, True, current_user.id, "api"))
     return AnalyzeResponse(job_id=job_id, status="pending", created_at=now)
 
 
@@ -174,28 +163,15 @@ async def chat_completions(
                     constraints=merged_user_context.get("constraints", []),
                     user_notes=merged_user_context.get("user_notes"),
                 )
-                now = _utcnow_iso()
-                _set_job(
+                task_service.create_job(
                     job_id,
-                    job_id=job_id,
                     user_id=current_user.id,
-                    status="pending",
-                    created_at=now,
-                    started_at=None,
-                    finished_at=None,
                     symbol=analyze_req.symbol,
                     trade_date=analyze_req.trade_date,
-                    error=None,
-                    overtime=False,
-                    overtime_at=None,
-                    result=None,
-                    decision=None,
+                    params={"kind": "analyze", "request": analyze_req.model_dump(mode="json")},
+                    request_source="chat",
                 )
-                _emit_job_event(
-                    job_id,
-                    "job.created",
-                    {"job_id": job_id, "symbol": analyze_req.symbol, "trade_date": analyze_req.trade_date},
-                )
+                task_service.claim_job(job_id)
                 await _run_job(job_id, analyze_req, True, True, current_user.id, "chat")
             except Exception as exc:
                 import traceback
@@ -274,29 +250,16 @@ async def chat_completions(
         user_notes=merged_user_context.get("user_notes"),
     )
     job_id = uuid4().hex
-    now = _utcnow_iso()
-    _set_job(
+    task_service.create_job(
         job_id,
-        job_id=job_id,
         user_id=current_user.id,
-        status="pending",
-        created_at=now,
-        started_at=None,
-        finished_at=None,
         symbol=analyze_req.symbol,
         trade_date=analyze_req.trade_date,
-        error=None,
-        overtime=False,
-        overtime_at=None,
-        result=None,
-        decision=None,
-    )
-    _emit_job_event(
-        job_id,
-        "job.created",
-        {"job_id": job_id, "symbol": analyze_req.symbol, "trade_date": analyze_req.trade_date},
+        params={"kind": "analyze", "request": analyze_req.model_dump(mode="json")},
+        request_source="chat",
     )
     if request.dry_run:
+        task_service.claim_job(job_id)
         await _run_job(job_id, analyze_req, True, True, current_user.id, "chat")
         status_text = _get_job(job_id).get("status", "completed")
         decision_text = _get_job(job_id).get("decision", "DRY_RUN")
@@ -320,7 +283,7 @@ async def chat_completions(
                 }
             ],
         }
-    _create_tracked_task(_run_job(job_id, analyze_req, True, True, current_user.id, "chat"))
+    enqueue_job(job_id, _run_job(job_id, analyze_req, True, True, current_user.id, "chat"))
     return {
         "id": f"chatcmpl-{job_id}",
         "object": "chat.completion",
