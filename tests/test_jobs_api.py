@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -96,3 +97,34 @@ def test_cancel_endpoint_moves_job_to_cancelled(client_and_user):
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "cancelled"
     assert client.get(f"/v1/jobs/{job_id}", headers=headers).json()["status"] == "cancelled"
+
+
+def test_retry_endpoint_dispatches_on_a_real_event_loop(client_and_user, monkeypatch):
+    """QA B1/M3: the retry route must schedule the runner on the app's loop.
+
+    No stubbing of ``dispatch_job``/``enqueue_job``: only the analysis coroutine
+    itself is replaced, so the claim -> schedule -> run path is the production one.
+    """
+    _client, headers, user_id = client_and_user
+    job_id = _create_failed_job(user_id)
+    calls: list = []
+
+    async def fake_run_job(run_job_id, request, *args, **kwargs):
+        calls.append((run_job_id, request.symbol))
+        task_service.apply_update(run_job_id, status="completed", decision="BUY", result={})
+
+    monkeypatch.setattr("api.main._run_job", fake_run_job)
+    monkeypatch.setenv("TA_JOB_QUEUE_POLL_SECONDS", "3600")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(f"/v1/jobs/{job_id}/retry", headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "running"
+        deadline = time.time() + 10
+        while not any(call[0] == job_id for call in calls) and time.time() < deadline:
+            time.sleep(0.02)
+
+    # Only assert the target job: the shared test DB may contain pending rows
+    # from earlier tests which the lifespan queue can also dispatch.
+    assert [call for call in calls if call[0] == job_id] == [(job_id, "600519.SH")]
+    assert task_service.load_job(job_id)["status"] == "completed"

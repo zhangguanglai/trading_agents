@@ -18,6 +18,8 @@ export function useSSE(jobId: string | null) {
     const reconnectAttemptsRef = useRef(0)
     const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
     const isTerminalRef = useRef(false)
+    // 可重试失败后保持运行态，等待 job.retry / job.retry_scheduled
+    const retryPendingRef = useRef(false)
 
     const {
         setIsConnected,
@@ -75,6 +77,7 @@ export function useSSE(jobId: string | null) {
                     break
 
                 case 'job.running':
+                    retryPendingRef.current = false
                     addChatMessage({
                         id: `job-running-${Date.now()}`,
                         role: 'system',
@@ -99,6 +102,7 @@ export function useSSE(jobId: string | null) {
                     break
 
                 case 'job.completed':
+                    retryPendingRef.current = false
                     isTerminalRef.current = true
                     setIsAnalyzing(false)
                     setReport((data.result || null) as AnalysisReport | null)
@@ -134,15 +138,17 @@ export function useSSE(jobId: string | null) {
                         break
                     }
                     if (data.retryable === true) {
-                        // 可重试失败会自动重新排队，保持连接等待 job.retry 事件
+                        // 可重试失败不是终态：后端会保持 SSE 连接并自动重排队
+                        retryPendingRef.current = true
                         addChatMessage({
                             id: `job-failed-${Date.now()}`,
                             role: 'system',
-                            content: `任务失败（${lifecycleUpdate?.errorMessage || '可重试错误'}），已安排自动重试`,
+                            content: `任务失败（${lifecycleUpdate?.errorMessage || '可重试错误'}），等待自动重试...`,
                             timestamp: new Date().toISOString()
                         })
                         break
                     }
+                    retryPendingRef.current = false
                     isTerminalRef.current = true
                     setIsAnalyzing(false)
                     addChatMessage({
@@ -160,6 +166,7 @@ export function useSSE(jobId: string | null) {
                     break
 
                 case 'job.cancelled':
+                    retryPendingRef.current = false
                     isTerminalRef.current = true
                     setIsAnalyzing(false)
                     addChatMessage({
@@ -177,6 +184,7 @@ export function useSSE(jobId: string | null) {
                     break
 
                 case 'job.retry':
+                    retryPendingRef.current = true
                     addChatMessage({
                         id: `job-retry-${Date.now()}`,
                         role: 'system',
@@ -192,6 +200,7 @@ export function useSSE(jobId: string | null) {
                     break
 
                 case 'job.retry_scheduled':
+                    retryPendingRef.current = true
                     addChatMessage({
                         id: `job-retry-scheduled-${Date.now()}`,
                         role: 'system',
@@ -296,6 +305,15 @@ export function useSSE(jobId: string | null) {
                     eventSource.close()
                     eventSourceRef.current = null
                     setIsConnected(false)
+                    if (retryPendingRef.current && !isTerminalRef.current) {
+                        // 可重试失败时后端通常保持连接；若仍收到 done，
+                        // 重连以继续接收 job.retry / job.running。
+                        if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current)
+                        reconnectTimerRef.current = setTimeout(() => {
+                            if (!isTerminalRef.current) connect()
+                        }, BASE_RECONNECT_DELAY_MS)
+                        return
+                    }
                     setIsAnalyzing(false)
                     return
                 }
@@ -358,6 +376,7 @@ export function useSSE(jobId: string | null) {
 
     useEffect(() => {
         isTerminalRef.current = false
+        retryPendingRef.current = false
         reconnectAttemptsRef.current = 0
         const cleanup = connect()
         return () => {

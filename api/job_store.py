@@ -15,8 +15,27 @@ from typing import Any, AsyncIterator, Dict, Optional, Protocol, runtime_checkab
 
 logger = logging.getLogger(__name__)
 
-_TERMINAL_STATUSES = frozenset({"completed", "failed"})
-_TERMINAL_EVENTS = frozenset({"job.completed", "job.failed"})
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def _is_terminal_job_event(event_name: str, data: dict) -> bool:
+    """A retryable failure is not terminal: the stream waits for the retry."""
+    if event_name == "job.completed" or event_name == "job.cancelled":
+        return True
+    if event_name == "job.failed":
+        return not bool((data or {}).get("retryable"))
+    return False
+
+
+def _is_terminal_job_state(job: dict) -> bool:
+    status = (job or {}).get("status")
+    if status in ("completed", "cancelled"):
+        return True
+    if status == "failed":
+        # A failed job with an automatic retry pending stays streamable.
+        return not bool((job or {}).get("retryable"))
+    return False
+
 
 # Per-job event queue cap. Prevents unbounded memory growth when an SSE
 # subscriber disconnects but `_run_job_inner` keeps emitting events. When the
@@ -254,12 +273,12 @@ class InMemoryJobStore:
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=poll_interval)
                     yield event
-                    if event["event"] in _TERMINAL_EVENTS:
+                    if _is_terminal_job_event(event["event"], event.get("data") or {}):
                         break
                 except asyncio.TimeoutError:
                     with self._lock:
-                        status = self._jobs.get(job_id, {}).get("status")
-                    if status in _TERMINAL_STATUSES:
+                        job = dict(self._jobs.get(job_id, {}))
+                    if _is_terminal_job_state(job):
                         break
                     yield {
                         "event": "ping",

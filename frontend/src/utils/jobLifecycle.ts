@@ -135,6 +135,21 @@ export function getJobLifecycleUpdate(
                     overtimeNotice: DEFAULT_OVERTIME_NOTICE,
                 }
             }
+            if (data.retryable === true) {
+                // 可重试失败不是终态：后端保持 SSE 连接并自动重新排队，
+                // 前端保持运行态，等待 job.retry_scheduled / job.retry。
+                const countdown = getRetryCountdownSeconds(
+                    typeof data.next_retry_at === 'string' ? data.next_retry_at : null,
+                )
+                const reason = errorMessage ? `（${errorMessage}）` : ''
+                return {
+                    isAnalyzing: true,
+                    runState: 'running',
+                    overtimeNotice: countdown === null
+                        ? `任务失败${reason}，等待自动重试...`
+                        : `任务失败${reason}，将在 ${countdown} 秒后自动重试`,
+                }
+            }
             return { isAnalyzing: false, runState: 'failed', overtimeNotice: null, errorMessage }
         }
         default:

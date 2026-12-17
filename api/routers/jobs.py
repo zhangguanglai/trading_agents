@@ -57,7 +57,8 @@ def _status_response(job: Dict[str, Any]) -> JobStatusResponse:
         max_retries=int(job.get("max_retries") or 0),
         retryable=bool(job.get("retryable")),
         next_retry_at=job.get("next_retry_at"),
-        can_retry=bool(job.get("can_retry")) or status in ("failed", "cancelled"),
+        # A retry needs a persisted snapshot; the service reports it.
+        can_retry=bool(job.get("can_retry")),
     )
 
 
@@ -109,11 +110,15 @@ def stream_job_events(job_id: str, current_user: UserDB = Depends(_require_api_u
 
 
 @router.post("/v1/jobs/{job_id}/retry", response_model=JobStatusResponse)
-def retry_job(job_id: str, current_user: UserDB = Depends(_require_api_user)) -> JobStatusResponse:
+async def retry_job(job_id: str, current_user: UserDB = Depends(_require_api_user)) -> JobStatusResponse:
     """Manually retry a failed/cancelled job from its persisted snapshot.
 
     Retrying reuses the same ``job_id``, so the report row (and every downstream
     notification keyed by it) is updated in place instead of duplicated.
+
+    This handler is ``async`` on purpose: ``dispatch_job`` schedules an asyncio
+    task, which requires a running event loop on the calling thread.  Sync
+    handlers run in a worker thread where ``asyncio.create_task`` raises.
     """
     _require_job_owner(job_id, current_user)
     try:
@@ -125,6 +130,8 @@ def retry_job(job_id: str, current_user: UserDB = Depends(_require_api_user)) ->
     except InvalidJobTransition as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     if not dispatch_job(job_id):
+        # Dispatch failed after the retry transition: the job was rolled back to
+        # pending (or marked failed) by the dispatcher, so no phantom running row.
         raise HTTPException(status_code=409, detail="任务重新分派失败，请稍后重试")
     return _status_response(_get_job(job_id))
 

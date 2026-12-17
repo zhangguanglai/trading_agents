@@ -82,6 +82,11 @@ class ApiService {
         return this.request<JobStatus>(`/v1/jobs/${jobId}/retry`, { method: 'POST' })
     }
 
+    /** 取消 pending/running 任务（幂等；409 = 任务已进入不可取消状态） */
+    async cancelJob(jobId: string): Promise<JobStatus> {
+        return this.request<JobStatus>(`/v1/jobs/${jobId}/cancel`, { method: 'POST' })
+    }
+
     async getKline(symbol: string, startDate?: string, endDate?: string): Promise<KlineResponse> {
         const params = new URLSearchParams({ symbol })
         if (startDate) params.append('start_date', startDate)

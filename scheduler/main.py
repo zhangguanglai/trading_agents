@@ -76,6 +76,7 @@ from api.services import (
     scheduled_service,
 )
 from api.scheduler_heartbeat import write_scheduler_heartbeat
+from api import task_service
 
 # Thin wrappers & job runner from the API module
 from api.services.job_service import (
@@ -252,6 +253,35 @@ async def _run_scheduled_job(task: dict, trade_date: str):
 
     _log(f"[Scheduler] Running {symbol} for user={user_id}")
     job_id = uuid4().hex
+    # Persist the job and claim it with the scheduler's own lease before running.
+    # Without this, ``_run_job`` would bootstrap a `running` row without a lease
+    # (and without a parameter snapshot), which the API persistent queue would
+    # reclaim as an orphan and fail with MISSING_SNAPSHOT (QA/SRE blocker).
+    try:
+        task_service.create_job(
+            job_id,
+            user_id=user_id,
+            symbol=symbol,
+            trade_date=_resolve_scheduled_trade_date(trade_date),
+            params={
+                "kind": "scheduled",
+                "task": task,
+                "requested_trade_date": trade_date,
+            },
+            request_source="scheduler",
+        )
+        if not task_service.claim_job(
+            job_id,
+            owner=task_service.process_owner(),
+            lease_ttl=task_service.scheduler_lease_seconds(),
+        ):
+            logger.warning(f"[Scheduler] Job {job_id} was already claimed; skipping")
+            return
+    except Exception:
+        # Degraded mode (e.g. DB unavailable): still run, with the bootstrap
+        # lease fallback inside ``apply_update``.
+        logger.warning(f"[Scheduler] Could not persist/claim job {job_id}", exc_info=True)
+
     try:
         await _run_scheduled_analysis_once(
             task,

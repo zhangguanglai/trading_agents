@@ -13,7 +13,7 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional
 
-from api.database import get_db_ctx
+from api.database import JobDB, get_db_ctx
 from api.job_state import InvalidJobTransition
 from api.runtime_config import _build_runtime_config
 from api.schemas import AnalyzeRequest
@@ -287,6 +287,8 @@ async def _run_job(
                     {
                         "job_id": job_id,
                         "error": err_msg,
+                        "error_code": "TIMEOUT",
+                        "retryable": False,
                         "elapsed_seconds": elapsed_seconds,
                         "hard_timeout_seconds": job_hard_timeout,
                     },
@@ -322,7 +324,38 @@ async def _run_job(
                 report_service.mark_report_failed(db, job_id, err_msg)
         except Exception:
             pass
-        emit_job_event(job_id, "job.failed", {"job_id": job_id, "error": err_msg})
+        _failed_state = task_service.load_job_view(job_id) or {}
+        emit_job_event(
+            job_id,
+            "job.failed",
+            {
+                "job_id": job_id,
+                "error": err_msg,
+                "error_code": _failed_state.get("error_code"),
+                "retryable": bool(_failed_state.get("retryable")),
+                "next_retry_at": _failed_state.get("next_retry_at"),
+            },
+        )
+
+
+class _JobNoLongerRunning(RuntimeError):
+    """Raised when a job is cancelled/finalized while post-processing is running.
+
+    Report writes must not resurrect a cancelled job: the write is skipped so a
+    late completion cannot overwrite the cancelled report.
+    """
+
+
+def _assert_job_running_sync(db: Any, job_id: str) -> None:
+    row = db.query(JobDB).filter(JobDB.id == job_id).first()
+    if row is None:
+        return
+    if row.status != "running":
+        raise _JobNoLongerRunning(f"job {job_id} is {row.status}; skipping report write")
+    # The lease owner is the attempt token: a worker that was recovered by
+    # another process must not write results any more.
+    if row.lease_owner not in (None, task_service.process_owner()):
+        raise _JobNoLongerRunning(f"job {job_id} was taken over by {row.lease_owner}; skipping report write")
 
 
 async def _save_report_or_raise(
@@ -334,6 +367,8 @@ async def _save_report_or_raise(
     """Run a report DB finalizer without turning persistence errors into success."""
     try:
         await asyncio.to_thread(save_callable)
+    except _JobNoLongerRunning:
+        raise
     except Exception as exc:
         message = f"Failed to {stage} report for job {job_id}: {exc}"
         _log(message)
@@ -787,10 +822,16 @@ async def _run_job_inner(
 
             # 自动保存报告到数据库
             _log(f"[Checkpoint] Job {job_id}: saving report to DB (save_report={save_report})")
+            if save_report and not await asyncio.to_thread(
+                task_service.is_job_running, job_id, owner=task_service.process_owner()
+            ):
+                _log(f"[Checkpoint] Job {job_id}: no longer running, skipping report write")
+                return
             if save_report:
 
                 def _save_report_sync():
                     with get_db_ctx() as save_db:
+                        _assert_job_running_sync(save_db, job_id)
                         report_service.create_report(
                             db=save_db,
                             symbol=request.symbol,
@@ -812,16 +853,20 @@ async def _run_job_inner(
 
             # 所有后处理完成后再标记 completed，防止 SSE 超时提前关闭流
             _log(f"[Checkpoint] Job {job_id}: marking job as completed (dual_horizon)")
-            _set_job(
-                job_id,
-                status="completed",
-                result=result,
-                decision=decision,
-                error=None,
-                overtime=False,
-                overtime_at=None,
-                finished_at=_utcnow_iso(),
-            )
+            try:
+                _set_job(
+                    job_id,
+                    status="completed",
+                    result=result,
+                    decision=decision,
+                    error=None,
+                    overtime=False,
+                    overtime_at=None,
+                    finished_at=_utcnow_iso(),
+                )
+            except InvalidJobTransition:
+                _log(f"[Job {job_id}] already terminal (cancelled); dropping late completion")
+                return
             _emit_job_event(
                 job_id,
                 "job.completed",
@@ -1064,11 +1109,17 @@ async def _run_job_inner(
         )
 
         # 自动保存/收口报告到数据库
+        if save_report and not await asyncio.to_thread(
+            task_service.is_job_running, job_id, owner=task_service.process_owner()
+        ):
+            _log(f"[Checkpoint] Job {job_id}: no longer running, skipping report finalize")
+            return
         if save_report:
 
             def _save_report_final_sync():
                 with get_db_ctx() as save_db:
                     try:
+                        _assert_job_running_sync(save_db, job_id)
                         report_service.create_report(
                             db=save_db,
                             symbol=request.symbol,
@@ -1098,16 +1149,20 @@ async def _run_job_inner(
                 _log(f"Failed to finalize report (DB save error): {e}")
                 raise
         # 所有后处理完成后再标记 completed，防止 SSE 超时提前关闭流
-        _set_job(
-            job_id,
-            status="completed",
-            result=result,
-            decision=decision,
-            error=None,
-            overtime=False,
-            overtime_at=None,
-            finished_at=_utcnow_iso(),
-        )
+        try:
+            _set_job(
+                job_id,
+                status="completed",
+                result=result,
+                decision=decision,
+                error=None,
+                overtime=False,
+                overtime_at=None,
+                finished_at=_utcnow_iso(),
+            )
+        except InvalidJobTransition:
+            _log(f"[Job {job_id}] already terminal (cancelled); dropping late completion")
+            return
         _emit_job_event(
             job_id,
             "job.completed",
@@ -1125,6 +1180,9 @@ async def _run_job_inner(
         )
         _log(f"Job completed successfully: {job_id}")
         _log(f"[Timer] TOTAL Job execution (single_horizon) took {time.time() - job_start_t:.2f}s")
+    except _JobNoLongerRunning as exc:
+        _log(f"[Job {job_id}] {exc}; leaving job/report state untouched")
+        return
     except Exception as exc:
         err_msg = _humanize_analysis_error(f"{type(exc).__name__}: {exc}")
         try:
@@ -1152,10 +1210,17 @@ async def _run_job_inner(
         except Exception as db_exc:
             _log(f"Failed to record failure in DB: {db_exc}")
 
+        _failed_state = task_service.load_job_view(job_id) or {}
         _emit_job_event(
             job_id,
             "job.failed",
-            {"job_id": job_id, "error": err_msg},
+            {
+                "job_id": job_id,
+                "error": err_msg,
+                "error_code": _failed_state.get("error_code"),
+                "retryable": bool(_failed_state.get("retryable")),
+                "next_retry_at": _failed_state.get("next_retry_at"),
+            },
         )
     finally:
         _shared_data_collector.evict(request.symbol, request.trade_date)

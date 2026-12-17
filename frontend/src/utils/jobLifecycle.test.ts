@@ -104,6 +104,33 @@ describe('Issue #32 lifecycle events', () => {
         expect(update).toMatchObject({ isAnalyzing: true, runState: 'running' })
         expect(update?.overtimeNotice).toMatch(/将在 \d+ 秒后自动重试/)
     })
+
+    it('keeps a retryable failure running and waits for the automatic retry', () => {
+        const update = getJobLifecycleUpdate('job.failed', {
+            error_code: 'RATE_LIMITED',
+            error: 'Error code: 429 too many requests',
+            retryable: true,
+        })
+        expect(update).toMatchObject({ isAnalyzing: true, runState: 'running' })
+        expect(update?.overtimeNotice).toContain('等待自动重试')
+
+        const scheduled = getJobLifecycleUpdate('job.failed', {
+            error: 'Error code: 429 too many requests',
+            retryable: true,
+            next_retry_at: new Date(Date.now() + 20_000).toISOString(),
+        })
+        expect(scheduled?.overtimeNotice).toMatch(/将在 \d+ 秒后自动重试/)
+    })
+
+    it('still terminates a non-retryable failure', () => {
+        const update = getJobLifecycleUpdate('job.failed', {
+            error_code: 'AUTH_INVALID',
+            error: 'Missing credentials',
+            retryable: false,
+        })
+        expect(update).toMatchObject({ isAnalyzing: false, runState: 'failed' })
+        expect(update?.errorMessage).toBe('AUTH_INVALID: Missing credentials')
+    })
 })
 
 describe('job lifecycle formatting', () => {

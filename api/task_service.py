@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -69,6 +70,20 @@ def default_max_retries() -> int:
 
 def lease_seconds() -> int:
     return max(1, _env_int("TA_JOB_LEASE_SECONDS", 120))
+
+
+def scheduler_lease_seconds() -> int:
+    """Lease for jobs executed outside the heartbeating queue (scheduler).
+
+    The scheduler runs one analysis per job without a lease heartbeat, so its
+    lease must cover the whole possible lifetime; otherwise the API queue would
+    reclaim a live job after ``TA_JOB_LEASE_SECONDS`` and fail it for a missing
+    snapshot.  ``TA_JOB_HARD_TIMEOUT`` is the upper bound of a run.
+    """
+    hard_timeout = _env_int("TA_JOB_HARD_TIMEOUT", 7200)
+    if hard_timeout <= 0:
+        hard_timeout = 24 * 3600
+    return max(lease_seconds(), hard_timeout + 600)
 
 
 def retry_base_seconds() -> int:
@@ -165,6 +180,71 @@ def record_event(
 _DATETIME_FIELDS = frozenset({"created_at", "started_at", "finished_at", "next_retry_at", "lease_expires_at"})
 _INT_FIELDS = frozenset({"progress", "retry_count", "max_retries"})
 
+#: Parameter snapshot allowlist: only these AnalyzeRequest fields are persisted,
+#: then any secret-looking key is stripped recursively.
+_REQUEST_SNAPSHOT_KEYS = frozenset(
+    {
+        "symbol",
+        "trade_date",
+        "selected_analysts",
+        "config_overrides",
+        "dry_run",
+        "query",
+        "horizons",
+        "user_intent",
+        "objective",
+        "risk_profile",
+        "investment_horizon",
+        "cash_available",
+        "current_position",
+        "current_position_pct",
+        "average_cost",
+        "max_loss_pct",
+        "constraints",
+        "user_notes",
+    }
+)
+_CONFIG_SNAPSHOT_KEYS = frozenset(
+    {
+        "llm_provider",
+        "deep_think_llm",
+        "quick_think_llm",
+        "backend_url",
+        "max_debate_rounds",
+        "max_risk_discuss_rounds",
+    }
+)
+_SECRET_KEY_PATTERN = re.compile(r"api[_-]?key|secret|token|password|credential|webhook", re.IGNORECASE)
+
+
+def _scrub_secrets(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _scrub_secrets(item) for key, item in value.items() if not _SECRET_KEY_PATTERN.search(str(key))}
+    if isinstance(value, list):
+        return [_scrub_secrets(item) for item in value]
+    return value
+
+
+def sanitize_job_params(params: Any) -> Any:
+    """Trim a job's parameter snapshot to an allowlist and strip secrets.
+
+    ``config_overrides`` accepts arbitrary client JSON; persisting it verbatim
+    could store an ``api_key`` in plaintext, so only runtime-config keys survive.
+    """
+    if not isinstance(params, dict):
+        return params
+    cleaned = dict(params)
+    request = cleaned.get("request")
+    if isinstance(request, dict):
+        trimmed = {key: value for key, value in request.items() if key in _REQUEST_SNAPSHOT_KEYS}
+        overrides = trimmed.get("config_overrides")
+        if isinstance(overrides, dict):
+            trimmed["config_overrides"] = {
+                key: value for key, value in overrides.items() if key in _CONFIG_SNAPSHOT_KEYS
+            }
+        cleaned["request"] = trimmed
+    return _scrub_secrets(cleaned)
+
 
 def _coerce_db_value(field: str, value: Any) -> Any:
     if field in _DATETIME_FIELDS:
@@ -217,9 +297,18 @@ def _apply_transition(
     now: datetime,
     event_name: Optional[str] = None,
     event_payload: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+) -> Tuple[Dict[str, Any], bool]:
+    """Apply one transition and report whether this writer won the CAS.
+
+    Returns ``(view, won)``.  ``won`` is False when another writer changed the
+    row first; if that writer already moved it to ``target`` the write is
+    idempotent, otherwise :class:`InvalidJobTransition` is raised.
+    """
     previous = row.status
     validate_transition(previous, target, job_id=row.id)
+    if previous == target:
+        # Same-status short circuit: no version bump, no duplicate event.
+        return repo.serialize_job(row), True
 
     fields: Dict[str, Any] = dict(db_fields)
     fields["status"] = target
@@ -273,6 +362,9 @@ def _apply_transition(
             next_retry_at=None,
         )
     elif target == JobStatus.PENDING.value:
+        # Retry / crash recovery starts over from the queue: reset coarse
+        # progress so the UI does not show the previous attempt's phase.
+        fields.update(phase="queued", progress=0)
         fields.setdefault("lease_owner", None)
         fields.setdefault("lease_expires_at", None)
         if "finished_at" not in db_fields:
@@ -282,8 +374,8 @@ def _apply_transition(
     if updated == 0:
         current = repo.get_job(db, row.id)
         if current is not None and current.status == target:
-            # Duplicate/idempotent write: keep the first transition's event.
-            return repo.serialize_job(current)
+            # Another writer already reached the target: idempotent, no event.
+            return repo.serialize_job(current), False
         current_status = current.status if current is not None else previous
         raise InvalidJobTransition(row.id, current_status, target, "concurrent state change")
 
@@ -315,7 +407,7 @@ def _apply_transition(
             dedupe_key=f"job.retry_scheduled:{version}",
         )
         publish_event(row.id, "job.retry_scheduled", retry_payload)
-    return view
+    return view, True
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -333,6 +425,7 @@ def create_job(
 ) -> Dict[str, Any]:
     """Persist a new pending job and mirror it into the job store."""
     now = _now()
+    params = sanitize_job_params(params)
     fields: Dict[str, Any] = {
         "user_id": user_id,
         "symbol": symbol,
@@ -409,11 +502,22 @@ def apply_update(job_id: str, **fields: Any) -> Dict[str, Any]:
         with ctx() as db:
             row = repo.get_job(db, job_id)
             if row is None:
+                # ``created_at`` is passed explicitly to avoid passing it twice.
+                created_at = db_fields.pop("created_at", None)
+                if status_value == JobStatus.RUNNING.value:
+                    # Bootstrap of a directly-started run (legacy/scheduler):
+                    # stamp an owner + lease so the API persistent queue does
+                    # not treat this live job as an orphan and reclaim it.
+                    db_fields.setdefault("lease_owner", process_owner())
+                    db_fields.setdefault(
+                        "lease_expires_at",
+                        now + timedelta(seconds=scheduler_lease_seconds()),
+                    )
                 row = repo.create_job_row(
                     db,
                     job_id=job_id,
                     status=status_value or JobStatus.PENDING.value,
-                    now=repo.to_datetime(fields.get("created_at")) or now,
+                    now=repo.to_datetime(created_at) or now,
                     **db_fields,
                 )
                 view = repo.serialize_job(row)
@@ -425,7 +529,7 @@ def apply_update(job_id: str, **fields: Any) -> Dict[str, Any]:
                         dedupe_key=f"boot:{status_value}:{view['version']}",
                     )
             elif status_value and status_value != row.status:
-                view = _apply_transition(db, row, status_value, db_fields, now=now)
+                view, _won = _apply_transition(db, row, status_value, db_fields, now=now)
             else:
                 if db_fields:
                     repo.update_job_cas(db, row, db_fields, now=now)
@@ -471,13 +575,14 @@ def apply_update(job_id: str, **fields: Any) -> Dict[str, Any]:
     return view or {}
 
 
-def claim_job(job_id: str, *, owner: Optional[str] = None) -> bool:
+def claim_job(job_id: str, *, owner: Optional[str] = None, lease_ttl: Optional[int] = None) -> bool:
     """Atomically claim a pending job for execution.
 
     Returns False when the job is already running, is owned by another worker,
-    or has a future retry time.  When the job has no persisted row (legacy
-    store-only flow) execution is allowed so behaviour is unchanged if the
-    database is unavailable.
+    or has a future retry time.  ``lease_ttl`` overrides the default lease for
+    processes that do not heartbeat (e.g. the scheduler).  When the job has no
+    persisted row (legacy store-only flow) execution is allowed so behaviour is
+    unchanged if the database is unavailable.
     """
     owner = owner or process_owner()
     now = _now()
@@ -494,17 +599,26 @@ def claim_job(job_id: str, *, owner: Optional[str] = None) -> bool:
                 return False
             if row.next_retry_at is not None and row.next_retry_at > now:
                 return False
-            _apply_transition(
+            _view, won = _apply_transition(
                 db,
                 row,
                 JobStatus.RUNNING.value,
-                {"lease_owner": owner, "lease_expires_at": now + timedelta(seconds=lease_seconds())},
+                {
+                    "lease_owner": owner,
+                    "lease_expires_at": now + timedelta(seconds=lease_ttl if lease_ttl else lease_seconds()),
+                    "phase": "initializing",
+                },
                 now=now,
             )
-            return True
+            if won:
+                # Keep the store mirror authoritative for immediate status reads.
+                _publish_view(job_id, _view)
+            return bool(won)
     except Exception:
-        logger.warning("Could not claim job %s; running without a lease", job_id, exc_info=True)
-        return True
+        # Fail closed: without a successful CAS we cannot prove exclusivity, and
+        # a second runner must never start (QA B2).
+        logger.warning("Could not claim job %s", job_id, exc_info=True)
+        return False
 
 
 def fail_job(job_id: str, *, error_code: str, error_message: str) -> Optional[Dict[str, Any]]:
@@ -516,7 +630,7 @@ def fail_job(job_id: str, *, error_code: str, error_message: str) -> Optional[Di
             row = repo.get_job(db, job_id)
             if row is None or row.status != JobStatus.RUNNING.value:
                 return None
-            view = _apply_transition(
+            view, _won = _apply_transition(
                 db,
                 row,
                 JobStatus.FAILED.value,
@@ -547,7 +661,7 @@ def begin_retry(job_id: str) -> Optional[Dict[str, Any]]:
                 "error_message": None,
                 "finished_at": None,
             }
-            view = _apply_transition(
+            view, won = _apply_transition(
                 db,
                 row,
                 JobStatus.PENDING.value,
@@ -556,6 +670,8 @@ def begin_retry(job_id: str) -> Optional[Dict[str, Any]]:
                 event_name="job.retry",
                 event_payload={"retry_count": fields["retry_count"]},
             )
+            if not won:
+                return None
     except Exception:
         logger.warning("Could not schedule retry for job %s", job_id, exc_info=True)
         return None
@@ -585,7 +701,7 @@ def request_retry(job_id: str) -> Dict[str, Any]:
             "error_message": None,
             "finished_at": None,
         }
-        view = _apply_transition(
+        view, won = _apply_transition(
             db,
             row,
             JobStatus.PENDING.value,
@@ -594,6 +710,8 @@ def request_retry(job_id: str) -> Dict[str, Any]:
             event_name="job.retry",
             event_payload={"retry_count": fields["retry_count"], "manual": True},
         )
+        if not won:
+            raise InvalidJobTransition(job_id, row.status, JobStatus.PENDING.value, "job changed concurrently")
     _publish_view(job_id, view)
     publish_event(job_id, "job.retry", {"job_id": job_id, "retry_count": view.get("retry_count"), "manual": True})
     return view
@@ -607,7 +725,12 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
         row = repo.get_job(db, job_id)
         if row is None:
             raise JobNotFoundError(job_id)
-        view = _apply_transition(db, row, JobStatus.CANCELLED.value, {}, now=now)
+        if row.status == JobStatus.CANCELLED.value:
+            # Same-status short circuit: no second event, no report rewrite.
+            return repo.serialize_job(row)
+        view, won = _apply_transition(db, row, JobStatus.CANCELLED.value, {}, now=now)
+        if not won:
+            raise InvalidJobTransition(job_id, row.status, JobStatus.CANCELLED.value, "job changed concurrently")
     _publish_view(job_id, view)
     publish_event(job_id, "job.cancelled", {"job_id": job_id, "error_code": view.get("error_code")})
     _mark_report_cancelled(job_id)
@@ -683,10 +806,12 @@ def requeue_stale_running(*, owner: Optional[str] = None, now: Optional[datetime
             for row in repo.list_running_jobs(db):
                 if row.lease_owner == owner:
                     continue
-                if row.lease_expires_at is None or row.lease_expires_at >= now:
+                # A missing lease is treated as expired: rows claimed by a dead
+                # worker (or bootstrapped externally) must be recoverable.
+                if row.lease_expires_at is not None and row.lease_expires_at >= now:
                     continue
                 try:
-                    _apply_transition(
+                    _view, won = _apply_transition(
                         db,
                         row,
                         JobStatus.PENDING.value,
@@ -698,6 +823,9 @@ def requeue_stale_running(*, owner: Optional[str] = None, now: Optional[datetime
                 except Exception:
                     logger.warning("Could not requeue stale job %s", row.id, exc_info=True)
                     continue
+                if not won:
+                    continue
+                _publish_view(row.id, _view)
                 requeued.append(row.id)
     except Exception:  # pragma: no cover
         logger.warning("Could not scan for stale jobs", exc_info=True)
@@ -722,6 +850,55 @@ def heartbeat(*, owner: Optional[str] = None, now: Optional[datetime] = None) ->
     except Exception:  # pragma: no cover
         logger.debug("Job heartbeat failed", exc_info=True)
         return 0
+
+
+def release_claim(job_id: str, *, owner: Optional[str] = None) -> bool:
+    """Return a claimed-but-not-started job to ``pending``.
+
+    Used when dispatch itself fails (e.g. no running event loop): leaving the
+    row ``running`` with a lease would produce a phantom job the UI reports as
+    in-progress forever.
+    """
+    owner = owner or process_owner()
+    now = _now()
+    view: Optional[Dict[str, Any]] = None
+    try:
+        ctx = _resolve_db_ctx()
+        with ctx() as db:
+            row = repo.get_job(db, job_id)
+            if row is None or row.status != JobStatus.RUNNING.value:
+                return False
+            if row.lease_owner not in (None, owner):
+                return False
+            view, won = _apply_transition(
+                db,
+                row,
+                JobStatus.PENDING.value,
+                {"next_retry_at": None},
+                now=now,
+                event_name="job.requeued",
+                event_payload={"reason": "dispatch_failed"},
+            )
+            if not won:
+                return False
+    except Exception:
+        logger.warning("Could not release claim for job %s", job_id, exc_info=True)
+        return False
+    _publish_view(job_id, view)
+    publish_event(job_id, "job.requeued", {"job_id": job_id, "reason": "dispatch_failed"})
+    return True
+
+
+def is_job_running(job_id: str, *, owner: Optional[str] = None) -> bool:
+    """True while the persisted job is running and (optionally) owned by us."""
+    job = load_job(job_id)
+    if job is None:
+        return True  # no persisted state (legacy/DB down): do not block the run
+    if job.get("status") != JobStatus.RUNNING.value:
+        return False
+    if owner is not None and job.get("lease_owner") not in (None, owner):
+        return False
+    return True
 
 
 def _publish_view(job_id: str, view: Dict[str, Any]) -> None:
