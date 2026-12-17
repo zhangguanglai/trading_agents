@@ -10,8 +10,10 @@ storage-backed checkpointer.
 Backends (``TA_CHECKPOINT_BACKEND``):
 
 * ``auto`` (default): Postgres when ``TA_CHECKPOINT_POSTGRES_URL`` (or a
-  ``postgresql://`` ``DATABASE_URL``) is reachable *and* the optional
-  ``langgraph-checkpoint-postgres`` package is installed, SQLite otherwise.
+  ``postgresql://`` ``DATABASE_URL``) is configured *and* the optional
+  ``langgraph-checkpoint-postgres`` package is installed; SQLite when no
+  Postgres URL is configured.  A configured URL without the package fails
+  loudly instead of silently storing checkpoints on a single host.
 * ``postgres``: require Postgres.  Raises :class:`CheckpointConfigurationError`
   when the URL or the package is missing.
 * ``sqlite``: ``langgraph-checkpoint-sqlite`` in WAL mode (single host only).
