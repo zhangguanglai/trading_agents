@@ -3,7 +3,7 @@ import {
     Bot, Loader2, Send, Sparkles, FileText, ChevronRight, Trash2,
     TrendingUp, MessageCircle, Newspaper, Calculator, BarChart2, DollarSign,
     ArrowBigUp, ArrowBigDown, Brain, Briefcase, Flame, Scale, Shield, CheckCircle2,
-    Activity,
+    Activity, RefreshCw, AlertCircle, Ban,
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -11,8 +11,12 @@ import { api } from '@/services/api'
 import { useAnalysisStore } from '@/stores/analysisStore'
 import {
     classifyRecoveredJobStatus,
+    DEFAULT_CANCELLED_NOTICE,
     DEFAULT_OVERTIME_NOTICE,
+    formatJobError,
+    formatJobPhase,
     getJobLifecycleUpdate,
+    getRetryCountdownSeconds,
     hasRecoveryPollingReachedLimit,
     RECOVERY_POLL_TIMEOUT_MESSAGE,
 } from '@/utils/jobLifecycle'
@@ -145,6 +149,7 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
     // Only used to trigger re-render when pending status changes
     const [, forceUpdate] = useState(0)
     const [expandedAgentMsgId, setExpandedAgentMsgId] = useState<string | null>(null)
+    const [retrying, setRetrying] = useState(false)
     // Use global default analysts from Settings (read-only here)
     const selectedAnalysts = (() => {
         try {
@@ -175,7 +180,11 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
 
     const {
         chatMessages,
+        currentJobId,
+        jobStatus,
         isAnalyzing,
+        analysisRunState,
+        analysisRunError,
         analysisOvertimeNotice,
         setCurrentJobId,
         setCurrentSymbol,
@@ -184,6 +193,7 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
         setAnalysisRunState,
         setAnalysisOvertimeNotice,
         setCurrentHorizon,
+        setJobStatus,
         updateAgentStatus,
         updateAgentSnapshot,
         addAgentReport,
@@ -216,12 +226,15 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
         signal.addEventListener('abort', onAbort, { once: true })
     })
 
-    const recoverInterruptedJob = async (signal: AbortSignal) => {
+    const recoverInterruptedJob = async (
+        signal: AbortSignal,
+        introMessage?: string,
+    ) => {
         const { currentJobId } = useAnalysisStore.getState()
         if (!currentJobId) return false
         let recoveryPollAttempts = 0
 
-        pushSystem(`分析流中断，正在回查任务状态：${currentJobId}`)
+        pushSystem(introMessage || `分析流中断，正在回查任务状态：${currentJobId}`)
         setIsConnected(false)
         setIsAnalyzing(true)
         setAnalysisRunState('running')
@@ -239,7 +252,9 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
             try {
                 const status = await api.getJobStatus(currentJobId)
                 if (signal.aborted) return false
+                setJobStatus(status)
                 const disposition = classifyRecoveredJobStatus(status.status, status.error)
+                const jobError = formatJobError(status)
 
                 if (disposition === 'completed') {
                     const result = await api.getJobResult(currentJobId)
@@ -281,15 +296,31 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
                     return true
                 }
 
-                if (disposition === 'failed') {
-                    pushAssistant(`分析失败：${status.error || 'unknown error'}`)
+                if (disposition === 'cancelled') {
+                    pushAssistant(`任务已取消：${jobError || DEFAULT_CANCELLED_NOTICE}`)
                     setCurrentHorizon(null)
                     setIsAnalyzing(false)
-                    setAnalysisRunState('failed', status.error || 'unknown error')
+                    setAnalysisRunState('cancelled', jobError || DEFAULT_CANCELLED_NOTICE)
                     return true
                 }
 
-                if (status.overtime || status.status === 'failed') {
+                if (disposition === 'failed') {
+                    const retryCountdown = getRetryCountdownSeconds(status.next_retry_at)
+                    if (status.retryable && retryCountdown !== null) {
+                        // 可重试失败会自动回到 pending，继续轮询等待新一轮执行
+                        setAnalysisOvertimeNotice(
+                            `任务失败（${jobError || '可重试错误'}），将在 ${retryCountdown} 秒后自动重试`
+                        )
+                    } else {
+                        pushAssistant(`分析失败：${jobError || 'unknown error'}`)
+                        setCurrentHorizon(null)
+                        setIsAnalyzing(false)
+                        setAnalysisRunState('failed', jobError || 'unknown error')
+                        return true
+                    }
+                }
+
+                if (status.overtime) {
                     setAnalysisOvertimeNotice(DEFAULT_OVERTIME_NOTICE)
                 }
             } catch (error) {
@@ -309,6 +340,34 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
             behavior: 'smooth',
         })
     }, [chatMessages])
+
+    // 运行中轮询持久化生命周期字段（phase/progress 没有独立 SSE 事件）
+    useEffect(() => {
+        if (!currentJobId) return
+        const terminal = analysisRunState === 'failed' || analysisRunState === 'cancelled'
+        if (!isAnalyzing && !terminal) return
+        let cancelled = false
+        let timer: number | null = null
+
+        const refresh = async () => {
+            try {
+                const status = await api.getJobStatus(currentJobId)
+                if (!cancelled) setJobStatus(status)
+            } catch {
+                // 生命周期轮询失败不打断流式分析
+            }
+        }
+
+        void refresh()
+        if (isAnalyzing) {
+            timer = window.setInterval(refresh, 5000)
+        }
+
+        return () => {
+            cancelled = true
+            if (timer !== null) window.clearInterval(timer)
+        }
+    }, [currentJobId, isAnalyzing, analysisRunState, setJobStatus])
 
     useEffect(() => () => {
         recoveryAbortRef.current?.abort()
@@ -332,15 +391,40 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
         })
     }
 
+    const handleRetryJob = async () => {
+        const jobId = useAnalysisStore.getState().currentJobId || currentJobId
+        if (!jobId || retrying) return
+        setRetrying(true)
+        try {
+            const status = await api.retryJob(jobId)
+            setJobStatus(status)
+            setAnalysisRunState('running')
+            setIsAnalyzing(true)
+            setAnalysisOvertimeNotice(null)
+            // 原 SSE 流已随任务终止关闭，重试后通过状态回查跟踪新一轮执行
+            recoveryAbortRef.current?.abort()
+            const controller = new AbortController()
+            recoveryAbortRef.current = controller
+            void recoverInterruptedJob(controller.signal, `任务已重新排队（${jobId}），正在回查执行状态...`)
+        } catch (error) {
+            const message = error instanceof Error ? error.message : '重试失败'
+            pushSystem(`重试失败：${message}`)
+            try {
+                setJobStatus(await api.getJobStatus(jobId))
+            } catch {
+                // 拉取最新状态失败时保留当前终态展示
+            }
+        } finally {
+            setRetrying(false)
+        }
+    }
+
     const parseAndDispatch = (event: StreamEvent) => {
         const { event: eventName, data } = event
         const lifecycleUpdate = getJobLifecycleUpdate(eventName, data)
         if (lifecycleUpdate) {
             setIsAnalyzing(lifecycleUpdate.isAnalyzing)
-            setAnalysisRunState(
-                lifecycleUpdate.runState,
-                eventName === 'job.failed' ? String(data.error || 'unknown error') : null,
-            )
+            setAnalysisRunState(lifecycleUpdate.runState, lifecycleUpdate.errorMessage ?? null)
             setAnalysisOvertimeNotice(lifecycleUpdate.overtimeNotice)
         }
 
@@ -425,8 +509,29 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
                 if (classifyRecoveredJobStatus('failed', typeof data.error === 'string' ? data.error : null) === 'running') {
                     break
                 }
+                if (data.retryable === true) {
+                    // 可重试失败：后端会自动回到 pending，不做终态收尾
+                    pushSystem(`任务失败（${lifecycleUpdate?.errorMessage || '可重试错误'}），已安排自动重试`)
+                    break
+                }
                 setCurrentHorizon(null)
-                pushAssistant(`分析失败：${String(data.error || 'unknown error')}`)
+                pendingAgentMsgIdsRef.current = new Set()
+                forceUpdate(n => n + 1)
+                markAgentMessagesComplete()
+                pushAssistant(`分析失败：${lifecycleUpdate?.errorMessage || String(data.error || 'unknown error')}`)
+                break
+            case 'job.cancelled':
+                setCurrentHorizon(null)
+                pendingAgentMsgIdsRef.current = new Set()
+                forceUpdate(n => n + 1)
+                markAgentMessagesComplete()
+                pushAssistant(`任务已取消：${lifecycleUpdate?.errorMessage || DEFAULT_CANCELLED_NOTICE}`)
+                break
+            case 'job.retry':
+                pushSystem(`🔄 ${lifecycleUpdate?.overtimeNotice || '任务正在重试中，请稍候...'}`)
+                break
+            case 'job.retry_scheduled':
+                pushSystem(`⏳ ${lifecycleUpdate?.overtimeNotice || '已安排自动重试，请稍候...'}`)
                 break
             case 'agent.status': {
                 const statusData = data as unknown as { agent: string; status: string; horizon?: string }
@@ -670,7 +775,8 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
                     parseAndDispatch({ event: currentEvent, data })
                     if (
                         currentEvent === 'job.completed' ||
-                        (currentEvent === 'job.failed' && classifyRecoveredJobStatus(
+                        currentEvent === 'job.cancelled' ||
+                        (currentEvent === 'job.failed' && data.retryable !== true && classifyRecoveredJobStatus(
                             'failed',
                             typeof data.error === 'string' ? data.error : null,
                         ) === 'failed')
@@ -770,6 +876,17 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
     }
 
     const hasAnyReport = chatMessages.some(m => m.role === 'report')
+    const isTerminalFailure = analysisRunState === 'failed' || analysisRunState === 'cancelled'
+    const jobErrorText = analysisRunState === 'failed'
+        ? (analysisRunError || (jobStatus ? formatJobError(jobStatus) : null))
+        : null
+    const cancelledReason = jobStatus?.error_message || analysisRunError || DEFAULT_CANCELLED_NOTICE
+    const jobProgress = typeof jobStatus?.progress === 'number'
+        ? Math.max(0, Math.min(Math.round(jobStatus.progress), 100))
+        : 0
+    const canRetryCurrentJob = Boolean(currentJobId) && (
+        jobStatus ? jobStatus.can_retry === true : isTerminalFailure
+    )
 
     return (
         <aside className="card h-full min-h-0 flex flex-col overflow-hidden">
@@ -834,6 +951,67 @@ export default function ChatCopilotPanel({ onSymbolDetected, onShowReport, initi
                 >
                     <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
                     <span>{analysisOvertimeNotice}</span>
+                </div>
+            )}
+
+            {isAnalyzing && jobStatus && (
+                <div
+                    role="status"
+                    className="mb-3 rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-2 text-xs text-blue-700 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-300"
+                >
+                    <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                            <span className="truncate">{formatJobPhase(jobStatus.phase)}</span>
+                        </span>
+                        <span className="shrink-0 font-semibold tabular-nums">{jobProgress}%</span>
+                    </div>
+                    <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-blue-100 dark:bg-slate-700/80">
+                        <div
+                            className="h-full rounded-full bg-gradient-to-r from-cyan-500 via-blue-500 to-indigo-500 transition-[width] duration-500 ease-out"
+                            style={{ width: `${Math.max(4, jobProgress)}%` }}
+                        />
+                    </div>
+                </div>
+            )}
+
+            {isTerminalFailure && (
+                <div
+                    role="alert"
+                    className={`mb-3 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
+                        analysisRunState === 'failed'
+                            ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-300'
+                            : 'border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-600 dark:bg-slate-800/70 dark:text-slate-300'
+                    }`}
+                >
+                    {analysisRunState === 'failed'
+                        ? <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        : <Ban className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
+                    <div className="min-w-0 flex-1">
+                        <p className="font-medium">{analysisRunState === 'failed' ? '分析失败' : '任务已取消'}</p>
+                        <p className="mt-0.5 break-words opacity-90">
+                            {analysisRunState === 'failed' ? (jobErrorText || '未知错误') : cancelledReason}
+                        </p>
+                        {(jobStatus?.retry_count ?? 0) > 0 && (
+                            <p className="mt-0.5 opacity-70">
+                                已重试 {jobStatus?.retry_count}/{jobStatus?.max_retries ?? 0} 次
+                            </p>
+                        )}
+                    </div>
+                    {canRetryCurrentJob && (
+                        <button
+                            type="button"
+                            onClick={handleRetryJob}
+                            disabled={retrying}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300 px-2 py-1 font-medium transition-colors hover:bg-white/70 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-500/50 dark:hover:bg-slate-700/60"
+                            title="重新排队该任务"
+                        >
+                            {retrying
+                                ? <Loader2 className="h-3 w-3 animate-spin" />
+                                : <RefreshCw className="h-3 w-3" />}
+                            重试
+                        </button>
+                    )}
                 </div>
             )}
 
